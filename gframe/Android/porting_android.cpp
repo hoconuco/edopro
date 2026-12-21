@@ -28,6 +28,7 @@
 #include "../client_card.h"
 #include "../client_field.h"
 #include "../ocgapi_constants.h"
+#include "../data_manager.h"
 
 #define JPARAMS(...)  "(" __VA_ARGS__ ")"
 #define JARRAY(...) "[" __VA_ARGS__
