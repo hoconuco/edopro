@@ -1102,54 +1102,38 @@ void park(irr::gui::IGUIElement* e) {
 	e->setRelativePosition(away);
 }
 
-void unpark(irr::gui::IGUIElement* e) {
-	for(auto it = parked.begin(); it != parked.end(); ++it) {
-		if(it->element == e) {
-			e->setRelativePosition(it->original);
-			parked.erase(it);
-			return;
-		}
-	}
-}
-
-void unparkAll() {
-	if(parked.empty())
-		return;
-	for(auto& p : parked)
-		p.element->setRelativePosition(p.original);
-	parked.clear();
-	ygo::mainGame->ResizePhaseButtons();
-}
-
 void updateParking() {
 	auto* g = ygo::mainGame;
+	std::vector<irr::gui::IGUIElement*> want;
 	if(dual_active && g->dInfo.isInDuel) {
 		if(!dual_panel) {
-			park(g->wCardImg);
-			park(g->wInfos);
-		} else {
-			unpark(g->wCardImg);
-			unpark(g->wInfos);
+			want.push_back(g->wCardImg);
+			want.push_back(g->wInfos);
 		}
-		park(g->wCmdMenu);
-		park(g->btnRestartSingle);
-		// prompts and card lists are fully handled on the companion screen
-		park(g->wQuery);
-		park(g->wOptions);
-		park(g->wPosSelect);
-		park(g->wFTSelect);
-		park(g->wMessage);
-		park(g->wCardSelect);
-		park(g->wCardDisplay);
-		park(g->wPhase);
-		park(g->btnChainIgnore);
-		park(g->btnChainAlways);
-		park(g->btnChainWhenAvail);
-		park(g->btnCancelOrFinish);
-		park(g->btnLeaveGame);
-	} else {
-		unparkAll();
+		for(irr::gui::IGUIElement* e : std::initializer_list<irr::gui::IGUIElement*>{
+				g->wCmdMenu, g->btnRestartSingle,
+				// prompts and card lists are fully handled on the companion screen
+				g->wQuery, g->wOptions, g->wPosSelect, g->wFTSelect, g->wMessage, g->wCardSelect, g->wCardDisplay,
+				g->wPhase, g->btnChainIgnore, g->btnChainAlways, g->btnChainWhenAvail, g->btnCancelOrFinish, g->btnLeaveGame })
+			want.push_back(e);
+	} else if(dual_active && !g->is_building && g->wMainMenu->isVisible()) {
+		// the main menu's buttons live on the companion screen's Home tab
+		want.push_back(g->wMainMenu);
 	}
+	bool phase_back = false;
+	for(auto it = parked.begin(); it != parked.end();) {
+		if(std::find(want.begin(), want.end(), it->element) == want.end()) {
+			it->element->setRelativePosition(it->original);
+			phase_back |= it->element == g->wPhase;
+			it = parked.erase(it);
+		} else {
+			++it;
+		}
+	}
+	if(phase_back)
+		g->ResizePhaseButtons();
+	for(auto* e : want)
+		park(e);
 }
 
 void sendSnapshot() {
