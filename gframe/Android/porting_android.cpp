@@ -1437,6 +1437,11 @@ void dualScreenOpenPile(int location) {
 
 void dualScreenRequestImage(int code) {
 	const auto image = loadCardImageBytes(static_cast<uint32_t>(code));
+	// Not on disk yet (e.g. search results never shown on the game screen): fetch it;
+	// the companion asks again shortly.
+	if(image.empty() && ygo::gImageDownloader &&
+	   ygo::gImageDownloader->GetDownloadStatus(static_cast<uint32_t>(code), ygo::imgType::ART) == ygo::ImageDownloader::downloadStatus::NONE)
+		ygo::gImageDownloader->AddToDownloadQueue(static_cast<uint32_t>(code), ygo::imgType::ART);
 	JniAttacher jni;
 	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenCardImage", JPARAMS(JINT JARRAY(JBYTE))JVOID);
 	if(mid == 0) {
