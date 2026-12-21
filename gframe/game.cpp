@@ -2180,8 +2180,10 @@ bool Game::MainLoop() {
 			fpsCounter->setRelativePosition(Resize(1024 - fpsCounterWidth, 620, 1024, 640));
 		}
 		wBtnSettings->setVisible(!(is_building || is_siding || dInfo.isInDuel || open_file));
+		DUAL_SCREEN(dualScreenFrame(delta_time));
 		DrawGUI();
 		DrawSpec();
+		DUAL_SCREEN(dualScreenDrawOverlay());
 		if(cardimagetextureloading) {
 			ShowCardInfo(showingcard);
 		}

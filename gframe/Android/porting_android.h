@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <functional>
 #include <string>
 #include "../text_types.h"
 #include "../address.h"
@@ -69,6 +70,17 @@ void dualScreenClearLog();
 void dualScreenAddChat(epro::wstringview line);
 
 void dualScreenClearChat();
+
+/** Called once per frame from the main loop: gamepad cursor, controls mirroring. **/
+void dualScreenFrame(uint32_t delta_ms);
+
+/** Draws the gamepad cursor on top of everything else. **/
+void dualScreenDrawOverlay();
+
+void dualScreenSetActive(bool active);
+void dualScreenQueue(std::function<void()> fn);
+void dualScreenClickIndex(int index);
+void dualScreenOpenSearch();
 
 static inline bool pathIsUri(epro::path_stringview path) {
 	return starts_with(path, EPRO_TEXT("content://"));

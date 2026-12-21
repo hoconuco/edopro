@@ -8,6 +8,10 @@
 #include <jni.h>
 #include <irrlicht.h>
 #include <vector>
+#include <atomic>
+#include <algorithm>
+#include <cmath>
+#include <functional>
 #include <unistd.h>
 #include <netinet/in.h>
 #include "../log.h"
@@ -719,6 +723,492 @@ void dualScreenClearChat() {
 	callDualVoid("dualScreenClearChat");
 }
 
+/*
+ * Dual screen controls.
+ * Every frame the game describes the buttons it currently shows (phases, card actions,
+ * prompts, deck editor tools) to the companion screen, which draws its own touch-friendly
+ * copies. Taps come back as indices into the same list and are turned into the exact GUI
+ * event the real button would have produced.
+ */
+namespace {
+
+enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK };
+enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R };
+enum DualFlags : int { DF_ENABLED = 1, DF_PRESSED = 2, DF_CURRENT = 4, DF_INERT = 8, DF_TOGGLE = 16 };
+
+struct DualControl {
+	irr::gui::IGUIElement* element;
+	DualGroup group;
+	DualRole role;
+	const wchar_t* label; // overrides the element's own text (icon-only buttons)
+};
+
+std::atomic_bool dual_active{ false };       // companion screen is showing
+std::atomic_bool dual_controller{ false };   // last input came from the built-in controller
+std::string dual_last_snapshot;
+
+bool reallyVisible(irr::gui::IGUIElement* e) {
+	return e && e->isTrulyVisible();
+}
+
+std::vector<DualControl> collectControls() {
+	std::vector<DualControl> ret;
+	auto* g = ygo::mainGame;
+	if(!g)
+		return ret;
+	auto add = [&](irr::gui::IGUIElement* e, DualGroup group, DualRole role = DR_NONE, const wchar_t* label = nullptr) {
+		ret.push_back({ e, group, role, label });
+	};
+	// Phases (DP/SP/M1 only show where we are, BP/M2/EP can be pressed)
+	add(g->btnDP, DG_PHASE);
+	add(g->btnSP, DG_PHASE);
+	add(g->btnM1, DG_PHASE);
+	add(g->btnBP, DG_PHASE, DR_PHASE_L);
+	add(g->btnM2, DG_PHASE, DR_PHASE_L);
+	add(g->btnEP, DG_PHASE, DR_PHASE_R);
+	// Card actions
+	add(g->btnActivate, DG_ACTION);
+	add(g->btnSummon, DG_ACTION);
+	add(g->btnSPSummon, DG_ACTION);
+	add(g->btnMSet, DG_ACTION);
+	add(g->btnSSet, DG_ACTION);
+	add(g->btnRepos, DG_ACTION);
+	add(g->btnAttack, DG_ACTION);
+	add(g->btnShowList, DG_ACTION);
+	add(g->btnOperation, DG_ACTION);
+	add(g->btnReset, DG_ACTION);
+	add(g->btnShuffle, DG_ACTION);
+	// Prompts
+	add(g->btnYes, DG_PROMPT, DR_PRIMARY);
+	add(g->btnNo, DG_PROMPT, DR_SECONDARY);
+	add(g->btnMsgOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnFirst, DG_PROMPT, DR_PRIMARY);
+	add(g->btnSecond, DG_PROMPT, DR_SECONDARY);
+	for(auto* b : g->btnOption)
+		add(b, DG_PROMPT);
+	add(g->btnOptionp, DG_PROMPT, DR_NONE, L"\u25C0");
+	add(g->btnOptionn, DG_PROMPT, DR_NONE, L"\u25B6");
+	add(g->btnOptionOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnPSAU, DG_PROMPT, DR_NONE, L"Attack");
+	add(g->btnPSAD, DG_PROMPT, DR_NONE, L"Face-down ATK");
+	add(g->btnPSDU, DG_PROMPT, DR_NONE, L"Defense");
+	add(g->btnPSDD, DG_PROMPT, DR_NONE, L"Set");
+	add(g->btnHand[0], DG_PROMPT, DR_NONE, L"\u270C Scissors");
+	add(g->btnHand[1], DG_PROMPT, DR_NONE, L"\u270A Rock");
+	add(g->btnHand[2], DG_PROMPT, DR_NONE, L"\u270B Paper");
+	add(g->btnSelectOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnDisplayOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnANNumberOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnANCardOK, DG_PROMPT, DR_PRIMARY);
+	add(g->btnCancelOrFinish, DG_PROMPT, DR_SECONDARY);
+	// Duel extras
+	add(g->btnChainIgnore, DG_DUEL);
+	add(g->btnChainAlways, DG_DUEL);
+	add(g->btnChainWhenAvail, DG_DUEL);
+	add(g->btnLeaveGame, g->is_building ? DG_DECK : DG_DUEL);
+	// Deck editor
+	add(g->btnSaveDeck, DG_DECK);
+	add(g->btnSaveDeckAs, DG_DECK);
+	add(g->btnRenameDeck, DG_DECK);
+	add(g->btnSortDeck, DG_DECK);
+	add(g->btnShuffleDeck, DG_DECK);
+	add(g->btnClearDeck, DG_DECK);
+	add(g->btnDeleteDeck, DG_DECK);
+	add(g->btnHandTest, DG_DECK);
+	add(g->btnSideOK, DG_DECK);
+	add(g->btnSideShuffle, DG_DECK);
+	add(g->btnSideSort, DG_DECK);
+	add(g->btnSideReload, DG_DECK);
+	return ret;
+}
+
+// The secondary role only applies to Cancel/Finish when nothing else is asking.
+bool roleApplies(const DualControl& c, const std::vector<DualControl>& all) {
+	if(c.element != ygo::mainGame->btnCancelOrFinish)
+		return true;
+	for(const auto& o : all)
+		if(o.role == DR_SECONDARY && o.element != c.element && reallyVisible(o.element))
+			return false;
+	return true;
+}
+
+std::wstring cleanText(const wchar_t* text) {
+	std::wstring ret = text ? text : L"";
+	for(auto& c : ret)
+		if(c == L'\t' || c == L'\n' || c == L'\r')
+			c = L' ';
+	return ret;
+}
+
+void clickElement(irr::gui::IGUIElement* e) {
+	if(!reallyVisible(e) || !e->isEnabled())
+		return;
+	const auto type = e->getType();
+	if(type == irr::gui::EGUIET_BUTTON) {
+		auto* button = static_cast<irr::gui::IGUIButton*>(e);
+		if(button->isPushButton())
+			button->setPressed(!button->isPressed());
+	}
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_GUI_EVENT;
+	ev.GUIEvent.Caller = e;
+	ev.GUIEvent.Element = nullptr;
+	ev.GUIEvent.EventType = irr::gui::EGET_BUTTON_CLICKED;
+	// Same path a real click takes: bubble up from the button to the game's event receiver.
+	if(auto* parent = e->getParent())
+		parent->OnEvent(ev);
+	else
+		ygo::mainGame->device->postEventFromUser(ev);
+}
+
+void clickRole(DualRole role) {
+	const auto controls = collectControls();
+	for(const auto& c : controls) {
+		if(c.role == role && reallyVisible(c.element) && c.element->isEnabled() && roleApplies(c, controls)) {
+			clickElement(c.element);
+			return;
+		}
+	}
+}
+
+/* ---- built-in controller: a cursor on the game screen ---- */
+
+struct PadState {
+	float lx = 0, ly = 0, rx = 0, ry = 0, hatx = 0, haty = 0;
+	bool up = false, down = false, left = false, right = false;
+	float cx = -1, cy = -1;   // cursor in window pixels
+	float wheel_acc = 0;
+	bool lmb = false, rmb = false;
+} pad;
+
+int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
+
+void postMouse(irr::EMOUSE_INPUT_EVENT type) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->device)
+		return;
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_MOUSE_INPUT_EVENT;
+	ev.MouseInput.Event = type;
+	ev.MouseInput.X = static_cast<irr::s32>(pad.cx);
+	ev.MouseInput.Y = static_cast<irr::s32>(pad.cy);
+	ev.MouseInput.ButtonStates = (pad.lmb ? irr::EMBSM_LEFT : 0) | (pad.rmb ? irr::EMBSM_RIGHT : 0);
+	if(type == irr::EMIE_MOUSE_WHEEL)
+		ev.MouseInput.Wheel = pad.wheel_acc > 0 ? 1.f : -1.f;
+	g->device->postEventFromUser(ev);
+}
+
+void setControllerActive(bool active) {
+	if(dual_controller.exchange(active) == active)
+		return;
+	if(active && pad.cx < 0) {
+		const auto& size = ygo::mainGame->window_size;
+		pad.cx = size.Width / 2.f;
+		pad.cy = size.Height / 2.f;
+	}
+	JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenController", JPARAMS(JBOOL)JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jboolean>(active));
+}
+
+void handlePadButton(int32_t keycode, bool down) {
+	setControllerActive(true);
+	switch(keycode) {
+		case AKEYCODE_DPAD_UP: pad.up = down; break;
+		case AKEYCODE_DPAD_DOWN: pad.down = down; break;
+		case AKEYCODE_DPAD_LEFT: pad.left = down; break;
+		case AKEYCODE_DPAD_RIGHT: pad.right = down; break;
+		case AKEYCODE_BUTTON_A:
+		case AKEYCODE_DPAD_CENTER:
+			pad.lmb = down;
+			postMouse(down ? irr::EMIE_LMOUSE_PRESSED_DOWN : irr::EMIE_LMOUSE_LEFT_UP);
+			break;
+		case AKEYCODE_BUTTON_B:
+			pad.rmb = down;
+			postMouse(down ? irr::EMIE_RMOUSE_PRESSED_DOWN : irr::EMIE_RMOUSE_LEFT_UP);
+			break;
+		case AKEYCODE_BUTTON_Y:
+			if(down) clickRole(DR_PRIMARY);
+			break;
+		case AKEYCODE_BUTTON_X:
+			if(down) clickRole(DR_SECONDARY);
+			break;
+		case AKEYCODE_BUTTON_L1:
+			if(down) clickRole(DR_PHASE_L);
+			break;
+		case AKEYCODE_BUTTON_R1:
+			if(down) clickRole(DR_PHASE_R);
+			break;
+		case AKEYCODE_BUTTON_SELECT:
+			if(down) callDualVoid("dualScreenNextTab");
+			break;
+		default: break;
+	}
+}
+
+bool isPadKey(int32_t keycode) {
+	switch(keycode) {
+		case AKEYCODE_DPAD_UP: case AKEYCODE_DPAD_DOWN: case AKEYCODE_DPAD_LEFT: case AKEYCODE_DPAD_RIGHT:
+		case AKEYCODE_DPAD_CENTER: case AKEYCODE_BUTTON_A: case AKEYCODE_BUTTON_B: case AKEYCODE_BUTTON_X:
+		case AKEYCODE_BUTTON_Y: case AKEYCODE_BUTTON_L1: case AKEYCODE_BUTTON_R1: case AKEYCODE_BUTTON_L2:
+		case AKEYCODE_BUTTON_R2: case AKEYCODE_BUTTON_THUMBL: case AKEYCODE_BUTTON_THUMBR:
+		case AKEYCODE_BUTTON_START: case AKEYCODE_BUTTON_SELECT:
+			return true;
+		default:
+			return false;
+	}
+}
+
+int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
+	const auto source = AInputEvent_getSource(event);
+	const auto type = AInputEvent_getType(event);
+	const bool fromPad = (source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK | AINPUT_SOURCE_DPAD)) != 0;
+	if(ygo::mainGame) {
+		if(type == AINPUT_EVENT_TYPE_KEY && fromPad && isPadKey(AKeyEvent_getKeyCode(event))) {
+			const auto action = AKeyEvent_getAction(event);
+			if(action == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(event) == 0)
+				handlePadButton(AKeyEvent_getKeyCode(event), true);
+			else if(action == AKEY_EVENT_ACTION_UP)
+				handlePadButton(AKeyEvent_getKeyCode(event), false);
+			return 1;
+		}
+		if(type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
+			pad.lx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, 0);
+			pad.ly = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0);
+			pad.rx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Z, 0);
+			pad.ry = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RZ, 0);
+			pad.hatx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_X, 0);
+			pad.haty = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_Y, 0);
+			if(std::abs(pad.lx) > 0.25f || std::abs(pad.ly) > 0.25f || std::abs(pad.ry) > 0.25f ||
+			   std::abs(pad.hatx) > 0.5f || std::abs(pad.haty) > 0.5f)
+				setControllerActive(true);
+			return 1;
+		}
+		if(type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN)
+			setControllerActive(false);
+	}
+	return irr_input_handler ? irr_input_handler(app, event) : 0;
+}
+
+void updateCursor(uint32_t delta_ms) {
+	if(!dual_controller)
+		return;
+	auto dead = [](float v) { return std::abs(v) < 0.15f ? 0.f : v; };
+	float mx = dead(pad.lx), my = dead(pad.ly);
+	// Ease-in curve: small tilts for precision, full tilt to cross the screen quickly
+	mx = mx * std::abs(mx);
+	my = my * std::abs(my);
+	if(pad.left || pad.hatx < -0.5f) mx = -0.6f;
+	if(pad.right || pad.hatx > 0.5f) mx = 0.6f;
+	if(pad.up || pad.haty < -0.5f) my = -0.6f;
+	if(pad.down || pad.haty > 0.5f) my = 0.6f;
+	const auto& size = ygo::mainGame->window_size;
+	if(mx != 0.f || my != 0.f) {
+		const float speed = size.Width * 1.1f / 1000.f; // full screen width in ~0.9s
+		pad.cx = std::min(std::max(pad.cx + mx * speed * delta_ms, 0.f), size.Width - 1.f);
+		pad.cy = std::min(std::max(pad.cy + my * speed * delta_ms, 0.f), size.Height - 1.f);
+		postMouse(irr::EMIE_MOUSE_MOVED);
+	}
+	// Right stick scrolls lists and card text
+	const float ry = dead(pad.ry);
+	if(ry != 0.f) {
+		pad.wheel_acc += -ry * delta_ms / 90.f;
+		while(std::abs(pad.wheel_acc) >= 1.f) {
+			postMouse(irr::EMIE_MOUSE_WHEEL);
+			pad.wheel_acc += pad.wheel_acc > 0 ? -1.f : 1.f;
+		}
+	} else {
+		pad.wheel_acc = 0;
+	}
+}
+
+/* ---- keeping moved buttons off the game screen ---- */
+
+struct Parked {
+	irr::gui::IGUIElement* element;
+	irr::core::recti original;
+};
+std::vector<Parked> parked;
+
+void park(irr::gui::IGUIElement* e) {
+	const irr::core::recti away(-20000, -20000, -20000 + 10, -20000 + 10);
+	const auto current = e->getRelativePosition();
+	if(current == away)
+		return;
+	bool known = false;
+	for(auto& p : parked) {
+		if(p.element == e) {
+			p.original = current; // the game moved it since (resize, phase layout)
+			known = true;
+		}
+	}
+	if(!known)
+		parked.push_back({ e, current });
+	e->setRelativePosition(away);
+}
+
+void unparkAll() {
+	if(parked.empty())
+		return;
+	for(auto& p : parked)
+		p.element->setRelativePosition(p.original);
+	parked.clear();
+	ygo::mainGame->ResizePhaseButtons();
+}
+
+void updateParking() {
+	auto* g = ygo::mainGame;
+	if(dual_active && g->dInfo.isInDuel) {
+		park(g->wPhase);
+		park(g->btnChainIgnore);
+		park(g->btnChainAlways);
+		park(g->btnChainWhenAvail);
+		park(g->btnCancelOrFinish);
+		park(g->btnLeaveGame);
+	} else {
+		unparkAll();
+	}
+}
+
+void sendSnapshot() {
+	auto* g = ygo::mainGame;
+	const auto controls = collectControls();
+	std::wstring out;
+	const wchar_t* mode = g->dInfo.isInDuel ? L"duel" : (g->is_building ? (g->is_siding ? L"side" : L"deck") : L"menu");
+	out += epro::format(L"mode\t{}\n", mode);
+	if(g->dInfo.isInDuel) {
+		auto name = [](const std::vector<std::wstring>& names, int idx) -> std::wstring {
+			return (idx >= 0 && idx < static_cast<int>(names.size())) ? cleanText(names[idx].data()) : L"";
+		};
+		out += epro::format(L"status\t{}\t{}\t{}\t{}\t{}\n", g->dInfo.lp[0], g->dInfo.lp[1], g->dInfo.turn,
+							name(g->dInfo.selfnames, g->dInfo.current_player[0]),
+							name(g->dInfo.opponames, g->dInfo.current_player[1]));
+	}
+	// Whatever question the game is asking right now
+	auto prompt = [&](irr::gui::IGUIElement* window, irr::gui::IGUIElement* body) {
+		if(!reallyVisible(window))
+			return;
+		std::wstring text = body ? cleanText(body->getText()) : L"";
+		if(text.empty())
+			text = cleanText(window->getText());
+		out += epro::format(L"prompt\t{}\n", text);
+	};
+	prompt(g->wQuery, g->stQMessage);
+	prompt(g->wOptions, g->stOptions);
+	prompt(g->wMessage, g->stMessage);
+	prompt(g->wFTSelect, nullptr);
+	prompt(g->wPosSelect, nullptr);
+	prompt(g->wHand, nullptr);
+	prompt(g->wCardSelect, nullptr);
+	prompt(g->wCardDisplay, nullptr);
+	prompt(g->wANNumber, nullptr);
+	prompt(g->wANCard, nullptr);
+	for(size_t i = 0; i < controls.size(); i++) {
+		const auto& c = controls[i];
+		if(!c.element || !reallyVisible(c.element))
+			continue;
+		int flags = 0;
+		if(c.element->isEnabled())
+			flags |= DF_ENABLED;
+		if(c.element->getType() == irr::gui::EGUIET_BUTTON) {
+			auto* b = static_cast<irr::gui::IGUIButton*>(c.element);
+			if(b->isPushButton())
+				flags |= DF_TOGGLE;
+			if(b->isPressed())
+				flags |= DF_PRESSED;
+		}
+		if(c.group == DG_PHASE) {
+			if(c.element->isSubElement())
+				flags |= DF_CURRENT;
+			if(c.element->getID() < 0)
+				flags |= DF_INERT;
+		}
+		const int role = roleApplies(c, controls) ? c.role : DR_NONE;
+		auto label = cleanText(c.label ? c.label : c.element->getText());
+		if(label.empty())
+			continue;
+		out += epro::format(L"ctl\t{}\t{}\t{}\t{}\t{}\n", i, static_cast<int>(c.group), role, flags, label);
+	}
+	auto utf8 = BufferIO::EncodeUTF8(out);
+	if(utf8 == dual_last_snapshot)
+		return;
+	dual_last_snapshot = utf8;
+	JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenControls", JPARAMS(JSTRING)JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	jstring jtext = NewJavaString(jni.env, utf8);
+	jni.env->CallVoidMethod(app_global->activity->clazz, mid, jtext);
+	jni.env->DeleteLocalRef(jtext);
+}
+
+}
+
+void dualScreenFrame(uint32_t delta_ms) {
+	if(!ygo::mainGame || !app_global)
+		return;
+	if(app_global->onInputEvent != gamepadInputHook) {
+		irr_input_handler = app_global->onInputEvent;
+		app_global->onInputEvent = gamepadInputHook;
+	}
+	updateCursor(delta_ms);
+	updateParking();
+	if(dual_active)
+		sendSnapshot();
+}
+
+void dualScreenSetActive(bool active) {
+	dual_active = active;
+	dual_last_snapshot.clear(); // resend everything to a freshly created screen
+}
+
+void dualScreenQueue(std::function<void()> fn) {
+	if(!app_global || !app_global->userData || !queued_messages_mutex || !events)
+		return;
+	std::lock_guard<epro::mutex> lock(*queued_messages_mutex);
+	events->emplace_back(std::move(fn));
+}
+
+void dualScreenClickIndex(int index) {
+	if(!ygo::mainGame)
+		return;
+	const auto controls = collectControls();
+	if(index < 0 || index >= static_cast<int>(controls.size()))
+		return;
+	clickElement(controls[index].element);
+}
+
+void dualScreenOpenSearch() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->is_building || !reallyVisible(g->ebCardName))
+		return;
+	// Same flow as tapping the search box: focus it, ask Java for the text, Java answers
+	// through putMessageBoxResult which fills the box and presses enter (= search).
+	g->env->setFocus(g->ebCardName);
+	showInputDialog(BufferIO::EncodeUTF8(g->ebCardName->getText()));
+}
+
+void dualScreenDrawOverlay() {
+	if(!dual_controller || !ygo::mainGame || pad.cx < 0)
+		return;
+	auto* driver = ygo::mainGame->driver;
+	const irr::core::position2di c(static_cast<irr::s32>(pad.cx), static_cast<irr::s32>(pad.cy));
+	const irr::s32 r = std::max<irr::s32>(8, static_cast<irr::s32>(ygo::mainGame->window_size.Height / 70));
+	const irr::video::SColor outline(220, 20, 10, 40), ring(255, 200, 160, 255), dot(255, 255, 255, 255);
+	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 2), outline, 24);
+	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 1), ring, 24);
+	driver->draw2DPolygon(c, static_cast<irr::f32>(r), ring, 24);
+	driver->draw2DPolygon(c, static_cast<irr::f32>(r - 1), outline, 24);
+	driver->draw2DRectangle(outline, { c.X - 3, c.Y - 3, c.X + 4, c.Y + 4 });
+	driver->draw2DRectangle(dot, { c.X - 2, c.Y - 2, c.X + 3, c.Y + 3 });
+}
+
 void dispatchQueuedMessages() {
 	auto& _events = *events;
 	std::unique_lock<epro::mutex> lock(*queued_messages_mutex);
@@ -757,4 +1247,21 @@ void android_main(android_app* app) {
 
 	porting::cleanupAndroid();
 	_exit(retval);
+}
+
+extern "C" {
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetActive(
+		JNIEnv* env, jclass thiz, jboolean active) {
+		porting::dualScreenSetActive(active);
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenClick(
+		JNIEnv* env, jclass thiz, jint index) {
+		porting::dualScreenQueue([index]() { porting::dualScreenClickIndex(index); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSearch(
+		JNIEnv* env, jclass thiz) {
+		porting::dualScreenQueue([]() { porting::dualScreenOpenSearch(); });
+	}
 }
