@@ -24,6 +24,7 @@
 #include "../utils.h"
 #include "../image_downloader.h"
 #include "../fmt.h"
+#include "../CGUIImageButton/CGUIImageButton.h"
 
 #define JPARAMS(...)  "(" __VA_ARGS__ ")"
 #define JARRAY(...) "[" __VA_ARGS__
