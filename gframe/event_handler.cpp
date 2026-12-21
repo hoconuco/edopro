@@ -1107,7 +1107,7 @@ bool ClientField::OnEvent(const irr::SEvent& event) {
 			if(root->getElementFromPoint(mousepos) != root)
 				break;
 			irr::core::vector2di pos = mainGame->Resize(event.MouseInput.X, event.MouseInput.Y, true);
-			if(pos.X < 300)
+			if(pos.X < mainGame->field_left_limit)
 				break;
 			GetHoverField(mousepos);
 			if((hovered_location & (LOCATION_DECK | LOCATION_GRAVE | LOCATION_REMOVED | LOCATION_EXTRA)) == 0)
@@ -1131,7 +1131,7 @@ bool ClientField::OnEvent(const irr::SEvent& event) {
 				mainGame->chain_when_avail = false;
 				UpdateChainButtons();
 			}
-			if(x < 300)
+			if(x < mainGame->field_left_limit)
 				break;
 			if(mainGame->wCmdMenu->isVisible() && !mainGame->wCmdMenu->getRelativePosition().isPointInside(mousepos))
 				mainGame->wCmdMenu->setVisible(false);
@@ -1522,7 +1522,7 @@ bool ClientField::OnEvent(const irr::SEvent& event) {
 			irr::core::vector2di mousepos(event.MouseInput.X, event.MouseInput.Y);
 			irr::s32 x = pos.X;
 			irr::s32 y = pos.Y;
-			if(x < 300) {
+			if(x < mainGame->field_left_limit) {
 				mainGame->stTip->setVisible(should_show_tip);
 				break;
 			}
@@ -1671,7 +1671,7 @@ bool ClientField::OnEvent(const irr::SEvent& event) {
 			break;
 		}
 		case irr::EMIE_LMOUSE_PRESSED_DOWN: {
-			if(!mainGame->dInfo.isInDuel || !isroot || event.MouseInput.X <= 300)
+			if(!mainGame->dInfo.isInDuel || !isroot || event.MouseInput.X <= mainGame->field_left_limit)
 				break;
 			mainGame->always_chain = true;
 			mainGame->ignore_chain = false;
@@ -1680,7 +1680,7 @@ bool ClientField::OnEvent(const irr::SEvent& event) {
 			break;
 		}
 		case irr::EMIE_RMOUSE_PRESSED_DOWN: {
-			if(!mainGame->dInfo.isInDuel || !isroot || event.MouseInput.X <= 300)
+			if(!mainGame->dInfo.isInDuel || !isroot || event.MouseInput.X <= mainGame->field_left_limit)
 				break;
 			mainGame->ignore_chain = true;
 			mainGame->always_chain = false;

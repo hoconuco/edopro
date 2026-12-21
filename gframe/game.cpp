@@ -1969,6 +1969,25 @@ irr::core::vector3df getUpVector() {
 
 static const auto defaultProjection = BuildProjectionMatrix(CAMERA_LEFT, CAMERA_RIGHT);
 
+#if EDOPRO_ANDROID
+// Dual screen: with the side panel gone, centre the field and zoom in a little.
+// The view is nudged down so your own hand stays fully on screen.
+static irr::core::matrix4 BuildWideFieldProjection(float aspect) {
+	constexpr float zoom = 0.87f;
+	constexpr float center_x = 0.0f;
+	constexpr float center_y = -0.06f;
+	const float height = (CAMERA_TOP - CAMERA_BOTTOM) * zoom;
+	const float width = height * aspect;
+	const float left = center_x - width / 2.f, right = center_x + width / 2.f;
+	const float bottom = center_y - height / 2.f, top = center_y + height / 2.f;
+	irr::core::matrix4 mProjection;
+	mProjection.buildProjectionMatrixPerspectiveLH(width, height, 1.0f, 100.0f);
+	mProjection[8] = (left + right) / (left - right);
+	mProjection[9] = (top + bottom) / (bottom - top);
+	return mProjection;
+}
+#endif
+
 bool Game::MainLoop() {
 	irr::core::matrix4 mProjection;
 	camera = smgr->addCameraSceneNode(0);
@@ -2161,7 +2180,25 @@ bool Game::MainLoop() {
 				ResizePhaseButtons();
 				should_refresh_hands = true;
 			}
-		} else if(should_refresh_hands && dInfo.isInDuel) {
+		}
+#if EDOPRO_ANDROID
+		{
+			const bool wide = dInfo.isInDuel && porting::dualScreenWideField();
+			if(wide) {
+				const float aspect = gGameConfig->keep_aspect_ratio ? (float)window_size.Width / (float)window_size.Height
+																	: (CAMERA_RIGHT - CAMERA_LEFT) / (CAMERA_TOP - CAMERA_BOTTOM);
+				camera->setProjectionMatrix(BuildWideFieldProjection(aspect));
+			}
+			if(wide != wide_field) {
+				wide_field = wide;
+				field_left_limit = wide ? 0 : 300;
+				if(!wide)
+					UpdateAspectRatio();
+				should_refresh_hands = true;
+			}
+		}
+#endif
+		if(should_refresh_hands && dInfo.isInDuel) {
 			should_refresh_hands = false;
 			dField.RefreshHandHitboxes();
 		}

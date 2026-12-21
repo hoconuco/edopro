@@ -688,6 +688,9 @@ public:
 
 	bool is_building;
 	bool is_siding;
+	// left edge (in 1024x640 units) of the clickable field; the info panel sits left of it
+	int field_left_limit{ 300 };
+	bool wide_field{ false };
 	uint32_t forbiddentypes;
 	uint16_t extra_rules;
 	uint64_t duel_param;

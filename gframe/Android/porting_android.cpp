@@ -746,6 +746,8 @@ struct DualControl {
 
 std::atomic_bool dual_active{ false };       // companion screen is showing
 std::atomic_bool dual_controller{ false };   // last input came from the built-in controller
+std::atomic_bool dual_nintendo{ true };      // face buttons labelled Nintendo style (A right, B bottom)
+std::atomic_bool dual_panel{ false };        // user asked to see the game's side panel again
 std::string dual_last_snapshot;
 
 bool reallyVisible(irr::gui::IGUIElement* e) {
@@ -806,6 +808,7 @@ std::vector<DualControl> collectControls() {
 	add(g->btnChainIgnore, DG_DUEL);
 	add(g->btnChainAlways, DG_DUEL);
 	add(g->btnChainWhenAvail, DG_DUEL);
+	add(g->btnRestartSingle, DG_DUEL);
 	add(g->btnLeaveGame, g->is_building ? DG_DECK : DG_DUEL);
 	// Deck editor
 	add(g->btnSaveDeck, DG_DECK);
@@ -870,6 +873,15 @@ void clickRole(DualRole role) {
 			return;
 		}
 	}
+	// Nothing to confirm: Y picks the first card action (e.g. Normal Summon)
+	if(role == DR_PRIMARY) {
+		for(const auto& c : controls) {
+			if(c.group == DG_ACTION && reallyVisible(c.element) && c.element->isEnabled()) {
+				clickElement(c.element);
+				return;
+			}
+		}
+	}
 }
 
 /* ---- built-in controller: a cursor on the game screen ---- */
@@ -918,6 +930,32 @@ void setControllerActive(bool active) {
 
 void handlePadButton(int32_t keycode, bool down) {
 	setControllerActive(true);
+	// Android reports buttons by position (Xbox style: A = bottom, B = right, X = left, Y = top).
+	// On Nintendo-labelled pads like the Duo's, go by the printed letters instead.
+	if(dual_nintendo) {
+		switch(keycode) {
+			case AKEYCODE_BUTTON_A: keycode = AKEYCODE_BUTTON_B; break;
+			case AKEYCODE_BUTTON_B: keycode = AKEYCODE_BUTTON_A; break;
+			case AKEYCODE_BUTTON_X: keycode = AKEYCODE_BUTTON_Y; break;
+			case AKEYCODE_BUTTON_Y: keycode = AKEYCODE_BUTTON_X; break;
+			default: break;
+		}
+	}
+	if(down) {
+		const wchar_t* name = nullptr;
+		switch(keycode) {
+			case AKEYCODE_BUTTON_A: name = L"A"; break;
+			case AKEYCODE_BUTTON_B: name = L"B"; break;
+			case AKEYCODE_BUTTON_X: name = L"X"; break;
+			case AKEYCODE_BUTTON_Y: name = L"Y"; break;
+			case AKEYCODE_BUTTON_L1: name = L"L"; break;
+			case AKEYCODE_BUTTON_R1: name = L"R"; break;
+			case AKEYCODE_BUTTON_SELECT: name = L"SELECT"; break;
+			default: break;
+		}
+		if(name)
+			callDualString("dualScreenPadPressed", name);
+	}
 	switch(keycode) {
 		case AKEYCODE_DPAD_UP: pad.up = down; break;
 		case AKEYCODE_DPAD_DOWN: pad.down = down; break;
@@ -1052,6 +1090,16 @@ void park(irr::gui::IGUIElement* e) {
 	e->setRelativePosition(away);
 }
 
+void unpark(irr::gui::IGUIElement* e) {
+	for(auto it = parked.begin(); it != parked.end(); ++it) {
+		if(it->element == e) {
+			e->setRelativePosition(it->original);
+			parked.erase(it);
+			return;
+		}
+	}
+}
+
 void unparkAll() {
 	if(parked.empty())
 		return;
@@ -1064,6 +1112,15 @@ void unparkAll() {
 void updateParking() {
 	auto* g = ygo::mainGame;
 	if(dual_active && g->dInfo.isInDuel) {
+		if(!dual_panel) {
+			park(g->wCardImg);
+			park(g->wInfos);
+		} else {
+			unpark(g->wCardImg);
+			unpark(g->wInfos);
+		}
+		park(g->wCmdMenu);
+		park(g->btnRestartSingle);
 		park(g->wPhase);
 		park(g->btnChainIgnore);
 		park(g->btnChainAlways);
@@ -1081,6 +1138,7 @@ void sendSnapshot() {
 	std::wstring out;
 	const wchar_t* mode = g->dInfo.isInDuel ? L"duel" : (g->is_building ? (g->is_siding ? L"side" : L"deck") : L"menu");
 	out += epro::format(L"mode\t{}\n", mode);
+	out += epro::format(L"panel\t{}\n", dual_panel ? 1 : 0);
 	if(g->dInfo.isInDuel) {
 		auto name = [](const std::vector<std::wstring>& names, int idx) -> std::wstring {
 			return (idx >= 0 && idx < static_cast<int>(names.size())) ? cleanText(names[idx].data()) : L"";
@@ -1167,6 +1225,18 @@ void dualScreenFrame(uint32_t delta_ms) {
 void dualScreenSetActive(bool active) {
 	dual_active = active;
 	dual_last_snapshot.clear(); // resend everything to a freshly created screen
+}
+
+void dualScreenSetNintendoLayout(bool nintendo) {
+	dual_nintendo = nintendo;
+}
+
+void dualScreenTogglePanel() {
+	dual_panel = !dual_panel;
+}
+
+bool dualScreenWideField() {
+	return dual_active && !dual_panel;
 }
 
 void dualScreenQueue(std::function<void()> fn) {
@@ -1259,6 +1329,16 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenClick(
 		JNIEnv* env, jclass thiz, jint index) {
 		porting::dualScreenQueue([index]() { porting::dualScreenClickIndex(index); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetNintendoLayout(
+		JNIEnv* env, jclass thiz, jboolean nintendo) {
+		porting::dualScreenSetNintendoLayout(nintendo);
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenTogglePanel(
+		JNIEnv* env, jclass thiz) {
+		porting::dualScreenQueue([]() { porting::dualScreenTogglePanel(); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSearch(

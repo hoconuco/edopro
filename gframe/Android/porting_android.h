@@ -81,6 +81,10 @@ void dualScreenSetActive(bool active);
 void dualScreenQueue(std::function<void()> fn);
 void dualScreenClickIndex(int index);
 void dualScreenOpenSearch();
+void dualScreenSetNintendoLayout(bool nintendo);
+void dualScreenTogglePanel();
+/** True while the side panel is hidden and the field should fill the game screen. **/
+bool dualScreenWideField();
 
 static inline bool pathIsUri(epro::path_stringview path) {
 	return starts_with(path, EPRO_TEXT("content://"));
