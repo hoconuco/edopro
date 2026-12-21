@@ -783,7 +783,7 @@ std::vector<DualControl> collectControls() {
 	add(g->btnShowList, DG_ACTION);
 	add(g->btnOperation, DG_ACTION);
 	add(g->btnReset, DG_ACTION);
-	add(g->btnShuffle, DG_ACTION);
+	add(g->btnShuffle, DG_DUEL);
 	// Prompts
 	add(g->btnYes, DG_PROMPT, DR_PRIMARY);
 	add(g->btnNo, DG_PROMPT, DR_SECONDARY);
@@ -1114,7 +1114,8 @@ void updateParking() {
 				g->wCmdMenu, g->btnRestartSingle,
 				// prompts and card lists are fully handled on the companion screen
 				g->wQuery, g->wOptions, g->wPosSelect, g->wFTSelect, g->wMessage, g->wCardSelect, g->wCardDisplay,
-				g->wPhase, g->btnChainIgnore, g->btnChainAlways, g->btnChainWhenAvail, g->btnCancelOrFinish, g->btnLeaveGame })
+				g->wPhase, g->btnChainIgnore, g->btnChainAlways, g->btnChainWhenAvail, g->btnCancelOrFinish, g->btnLeaveGame,
+				g->fpsCounter })
 			want.push_back(e);
 	} else if(dual_active && !g->is_building && g->wMainMenu->isVisible()) {
 		// the main menu's buttons live on the companion screen's Home tab
