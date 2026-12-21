@@ -18,6 +18,8 @@
 #include "../epro_mutex.h"
 #include "../epro_thread.h"
 #include "../utils.h"
+#include "../image_downloader.h"
+#include "../fmt.h"
 
 #define JPARAMS(...)  "(" __VA_ARGS__ ")"
 #define JARRAY(...) "[" __VA_ARGS__
@@ -571,6 +573,150 @@ const wchar_t* getTextFromClipboard() {
 
 	jnienv->DeleteLocalRef(js_clip);
 	return text.c_str();
+}
+
+/*
+ * Dual screen companion.
+ * The game keeps rendering on the main display through the NativeActivity window;
+ * the secondary display is a plain Android Presentation (see DualScreen.java) fed from here.
+ */
+namespace {
+
+std::vector<char> readWholeFile(irr::io::IReadFile* file) {
+	std::vector<char> ret;
+	if(!file)
+		return ret;
+	const auto size = file->getSize();
+	if(size > 0) {
+		ret.resize(static_cast<size_t>(size));
+		const auto read = file->read(ret.data(), static_cast<size_t>(size));
+		ret.resize(read > 0 ? static_cast<size_t>(read) : 0);
+	}
+	file->drop();
+	return ret;
+}
+
+// Mirrors the lookup order of ImageManager::LoadCardTexture, but returns the raw
+// encoded bytes so that Java can decode them at the secondary screen's resolution.
+std::vector<char> loadCardImageBytes(uint32_t code) {
+	if(!ygo::mainGame || !ygo::mainGame->device)
+		return {};
+	auto filesystem = ygo::mainGame->device->getFileSystem();
+	auto openPath = [&](epro::path_stringview path) -> irr::io::IReadFile* {
+		return filesystem->createAndOpenFile({ path.data(), static_cast<irr::u32>(path.size()) });
+	};
+	if(ygo::gImageDownloader &&
+	   ygo::gImageDownloader->GetDownloadStatus(code, ygo::imgType::ART) == ygo::ImageDownloader::downloadStatus::DOWNLOADED) {
+		auto ret = readWholeFile(openPath(ygo::gImageDownloader->GetDownloadPath(code, ygo::imgType::ART)));
+		if(!ret.empty())
+			return ret;
+	}
+	for(const auto& path : ygo::mainGame->pic_dirs) {
+		for(auto extension : { EPRO_TEXT(".png"), EPRO_TEXT(".jpg") }) {
+			irr::io::IReadFile* file = nullptr;
+			if(path == EPRO_TEXT("archives")) {
+				file = ygo::Utils::FindFileInArchives(EPRO_TEXT("pics/"), epro::format(EPRO_TEXT("{}{}"), code, extension));
+			} else {
+				const auto filename = epro::format(EPRO_TEXT("{}{}{}"), path, code, extension);
+				file = openPath(filename);
+			}
+			auto ret = readWholeFile(file);
+			if(!ret.empty())
+				return ret;
+		}
+	}
+	return {};
+}
+
+uint32_t dual_last_code = 0;
+bool dual_last_had_image = false;
+
+void callDualVoid(const char* method) {
+	porting::JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(porting::nativeActivity, method, JPARAMS()JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	jni.env->CallVoidMethod(porting::app_global->activity->clazz, mid);
+}
+
+void callDualString(const char* method, epro::wstringview text) {
+	porting::JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(porting::nativeActivity, method, JPARAMS(JSTRING)JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	jstring jtext = NewJavaString(jni.env, BufferIO::EncodeUTF8(text));
+	jni.env->CallVoidMethod(porting::app_global->activity->clazz, mid, jtext);
+	jni.env->DeleteLocalRef(jtext);
+}
+
+}
+
+void dualScreenShowCard(uint32_t code, epro::wstringview name, epro::wstringview info,
+						epro::wstringview data, epro::wstringview setname,
+						epro::wstringview passcode, epro::wstringview text) {
+	// ShowCardInfo gets called repeatedly for the same card while its picture is still
+	// downloading; only resend once we actually have something new to show.
+	if(code == dual_last_code && dual_last_had_image)
+		return;
+	const auto image = loadCardImageBytes(code);
+	dual_last_code = code;
+	dual_last_had_image = !image.empty();
+
+	JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenShowCard",
+										 JPARAMS(JINT JSTRING JSTRING JSTRING JSTRING JSTRING JSTRING JARRAY(JBYTE))JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	auto jstr = [&](epro::wstringview s) { return NewJavaString(jni.env, BufferIO::EncodeUTF8(s)); };
+	jstring jname = jstr(name);
+	jstring jinfo = jstr(info);
+	jstring jdata = jstr(data);
+	jstring jsetname = jstr(setname);
+	jstring jpasscode = jstr(passcode);
+	jstring jtext = jstr(text);
+	jbyteArray jimage = nullptr;
+	if(!image.empty()) {
+		jimage = jni.env->NewByteArray(static_cast<jsize>(image.size()));
+		jni.env->SetByteArrayRegion(jimage, 0, static_cast<jsize>(image.size()), reinterpret_cast<const jbyte*>(image.data()));
+	}
+	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jint>(code),
+							jname, jinfo, jdata, jsetname, jpasscode, jtext, jimage);
+	if(jimage)
+		jni.env->DeleteLocalRef(jimage);
+	jni.env->DeleteLocalRef(jtext);
+	jni.env->DeleteLocalRef(jpasscode);
+	jni.env->DeleteLocalRef(jsetname);
+	jni.env->DeleteLocalRef(jdata);
+	jni.env->DeleteLocalRef(jinfo);
+	jni.env->DeleteLocalRef(jname);
+}
+
+void dualScreenClearCard() {
+	dual_last_code = 0;
+	dual_last_had_image = false;
+	callDualVoid("dualScreenClearCard");
+}
+
+void dualScreenAddLog(epro::wstringview line) {
+	callDualString("dualScreenAddLog", line);
+}
+
+void dualScreenClearLog() {
+	callDualVoid("dualScreenClearLog");
+}
+
+void dualScreenAddChat(epro::wstringview line) {
+	callDualString("dualScreenAddChat", line);
+}
+
+void dualScreenClearChat() {
+	callDualVoid("dualScreenClearChat");
 }
 
 void dispatchQueuedMessages() {

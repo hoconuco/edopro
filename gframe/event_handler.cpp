@@ -1822,10 +1822,16 @@ bool ClientField::OnCommonEvent(const irr::SEvent& event, bool& stopPropagation)
 			case BUTTON_CLEAR_LOG: {
 				mainGame->lstLog->clear();
 				mainGame->logParam.clear();
+#if EDOPRO_ANDROID
+				porting::dualScreenClearLog();
+#endif
 				return true;
 			}
 			case BUTTON_CLEAR_CHAT: {
 				mainGame->lstChat->clear();
+#if EDOPRO_ANDROID
+				porting::dualScreenClearChat();
+#endif
 				for(int i = 0; i < 8; i++) {
 					mainGame->chatMsg[i].clear();
 					mainGame->chatType[i] = 0;

@@ -47,6 +47,12 @@
 #define DispatchQueue() ((void)0)
 #endif
 
+#if EDOPRO_ANDROID
+#define DUAL_SCREEN(...) porting::__VA_ARGS__
+#else
+#define DUAL_SCREEN(...) ((void)0)
+#endif
+
 #if IRRLICHT_VERSION_MAJOR==1 && IRRLICHT_VERSION_MINOR==9
 #define ClearZBuffer(driver) do {driver->clearBuffers(irr::video::ECBF_DEPTH);} while(0)
 #else
@@ -2855,8 +2861,11 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 		cardimagetextureloading = true;
 	imgCard->setImage(img);
 	showingcard = code;
-	if(only_texture)
+	if(only_texture) {
+		if(cd)
+			UpdateDualScreenCard(code);
 		return;
+	}
 	auto tmp_code = code;
 	if(cd->IsInArtworkOffsetRange())
 		tmp_code = cd->alias;
@@ -2910,6 +2919,11 @@ void Game::ShowCardInfo(uint32_t code, bool resize, imgType type) {
 	}
 	RefreshCardInfoTextPositions();
 	stText->setText(gDataManager->GetText(code).data());
+	UpdateDualScreenCard(code);
+}
+void Game::UpdateDualScreenCard(uint32_t code) {
+	DUAL_SCREEN(dualScreenShowCard(code, stName->getText(), stInfo->getText(), stDataInfo->getText(),
+								   stSetName->getText(), stPasscodeScope->getText(), stText->getText()));
 }
 void Game::RefreshCardInfoTextPositions() {
 	const int xLeft = Scale(15);
@@ -2937,6 +2951,7 @@ void Game::ClearCardInfo(int player) {
 	stText->setText(L"");
 	cardimagetextureloading = false;
 	showingcard = 0;
+	DUAL_SCREEN(dualScreenClearCard());
 }
 void Game::AddChatMsg(epro::wstringview msg, int player, int type) {
 	for(int i = 7; i > 0; --i) {
@@ -2972,6 +2987,7 @@ void Game::AddChatMsg(epro::wstringview msg, int player, int type) {
 	}
 	chatMsg[0] = epro::format(L"{}: {}", sender, msg);
 	lstChat->addItem(chatMsg[0].data());
+	DUAL_SCREEN(dualScreenAddChat(chatMsg[0]));
 }
 void Game::AddChatMsg(epro::wstringview name, epro::wstringview msg, int type) {
 	for(int i = 7; i > 0; --i) {
@@ -3000,11 +3016,13 @@ void Game::AddChatMsg(epro::wstringview name, epro::wstringview msg, int type) {
 	else
 		chatMsg[0] = epro::format(L"System: {}", msg);
 	lstChat->addItem(chatMsg[0].data());
+	DUAL_SCREEN(dualScreenAddChat(chatMsg[0]));
 	gSoundManager->PlaySoundEffect(SoundManager::SFX::CHAT);
 }
 void Game::AddLog(epro::wstringview msg, int param) {
 	logParam.push_back(param);
 	lstLog->addItem(msg.data());
+	DUAL_SCREEN(dualScreenAddLog(msg));
 	if(!env->hasFocus(lstLog)) {
 		lstLog->setSelected(-1);
 	}
@@ -3072,6 +3090,8 @@ void Game::CloseDuelWindow() {
 	wChat->setVisible(false);
 	lstLog->clear();
 	logParam.clear();
+	DUAL_SCREEN(dualScreenClearLog());
+	DUAL_SCREEN(dualScreenClearCard());
 	lstHostList->clear();
 	DuelClient::hosts.clear();
 	ClearTextures();

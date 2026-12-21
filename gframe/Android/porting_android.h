@@ -1,6 +1,7 @@
 #ifndef PORTING_ANDROID_H
 #define PORTING_ANDROID_H
 
+#include <cstdint>
 #include <vector>
 #include <string>
 #include "../text_types.h"
@@ -52,6 +53,22 @@ bool deleteFileUri(epro::path_stringview fileUri);
 int openFdFromUri(epro::path_stringview fileUri, epro::path_stringview mode);
 
 std::vector<epro::path_string> listFilesInFolder(epro::path_stringview folderUri);
+
+/** Dual screen companion (secondary display, e.g. Retroid Pocket Duo / AYN Thor).
+ *  All of these are cheap no-ops on the Java side when no secondary display is present. **/
+void dualScreenShowCard(uint32_t code, epro::wstringview name, epro::wstringview info,
+						epro::wstringview data, epro::wstringview setname,
+						epro::wstringview passcode, epro::wstringview text);
+
+void dualScreenClearCard();
+
+void dualScreenAddLog(epro::wstringview line);
+
+void dualScreenClearLog();
+
+void dualScreenAddChat(epro::wstringview line);
+
+void dualScreenClearChat();
 
 static inline bool pathIsUri(epro::path_stringview path) {
 	return starts_with(path, EPRO_TEXT("content://"));

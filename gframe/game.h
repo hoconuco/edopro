@@ -558,6 +558,7 @@ public:
 	void UpdateRepoInfo(const GitRepo* repo, RepoGui* grepo);
 	void LoadServers();
 	void ShowCardInfo(uint32_t code, bool resize = false, imgType type = imgType::ART);
+	void UpdateDualScreenCard(uint32_t code);
 	void RefreshCardInfoTextPositions();
 	void ClearCardInfo(int player = 0);
 	void AddChatMsg(epro::wstringview msg, int player, int type);
