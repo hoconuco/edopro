@@ -25,6 +25,9 @@
 #include "../image_downloader.h"
 #include "../fmt.h"
 #include "../CGUIImageButton/CGUIImageButton.h"
+#include "../client_card.h"
+#include "../client_field.h"
+#include "../ocgapi_constants.h"
 
 #define JPARAMS(...)  "(" __VA_ARGS__ ")"
 #define JARRAY(...) "[" __VA_ARGS__
@@ -733,8 +736,8 @@ void dualScreenClearChat() {
  */
 namespace {
 
-enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK };
-enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R };
+enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK, DG_MENU };
+enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R, DR_SAVE };
 enum DualFlags : int { DF_ENABLED = 1, DF_PRESSED = 2, DF_CURRENT = 4, DF_INERT = 8, DF_TOGGLE = 16 };
 
 struct DualControl {
@@ -811,7 +814,7 @@ std::vector<DualControl> collectControls() {
 	add(g->btnRestartSingle, DG_DUEL);
 	add(g->btnLeaveGame, g->is_building ? DG_DECK : DG_DUEL);
 	// Deck editor
-	add(g->btnSaveDeck, DG_DECK);
+	add(g->btnSaveDeck, DG_DECK, DR_SAVE);
 	add(g->btnSaveDeckAs, DG_DECK);
 	add(g->btnRenameDeck, DG_DECK);
 	add(g->btnSortDeck, DG_DECK);
@@ -823,6 +826,15 @@ std::vector<DualControl> collectControls() {
 	add(g->btnSideShuffle, DG_DECK);
 	add(g->btnSideSort, DG_DECK);
 	add(g->btnSideReload, DG_DECK);
+	add(g->btnYdkeManage, DG_DECK);
+	add(g->btnClearFilter, DG_DECK);
+	// Main menu
+	add(g->btnOnlineMode, DG_MENU);
+	add(g->btnLanMode, DG_MENU);
+	add(g->btnSingleMode, DG_MENU);
+	add(g->btnReplayMode, DG_MENU);
+	add(g->btnDeckEdit, DG_MENU);
+	add(g->btnModeExit, DG_MENU);
 	return ret;
 }
 
@@ -1121,6 +1133,14 @@ void updateParking() {
 		}
 		park(g->wCmdMenu);
 		park(g->btnRestartSingle);
+		// prompts and card lists are fully handled on the companion screen
+		park(g->wQuery);
+		park(g->wOptions);
+		park(g->wPosSelect);
+		park(g->wFTSelect);
+		park(g->wMessage);
+		park(g->wCardSelect);
+		park(g->wCardDisplay);
 		park(g->wPhase);
 		park(g->btnChainIgnore);
 		park(g->btnChainAlways);
@@ -1166,6 +1186,48 @@ void sendSnapshot() {
 	prompt(g->wCardDisplay, nullptr);
 	prompt(g->wANNumber, nullptr);
 	prompt(g->wANCard, nullptr);
+	if(g->is_building) {
+		auto& db = g->deckBuilder;
+		const int sel = g->cbDBDecks->getSelected();
+		const auto& deck = db.GetCurrentDeck();
+		const std::wstring name = sel >= 0 ? cleanText(g->cbDBDecks->getItem(sel)) : L"";
+		const int lf = g->cbDBLFList->getSelected();
+		const std::wstring lfname = lf >= 0 ? cleanText(g->cbDBLFList->getItem(lf)) : L"";
+		out += epro::format(L"deckinfo\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+							name, db.IsDirty() ? 1 : 0, deck.main.size(), db.main_monster_count, db.main_spell_count,
+							db.main_trap_count, deck.extra.size(), db.extra_fusion_count, db.extra_synchro_count,
+							db.extra_xyz_count, db.extra_link_count, deck.side.size(), lfname);
+		auto items = [&](const wchar_t* kind, irr::gui::IGUIComboBox* cb) {
+			const int selected = cb->getSelected();
+			for(irr::u32 i = 0; i < cb->getItemCount(); i++)
+				out += epro::format(L"{}\t{}\t{}\t{}\n", kind, i, static_cast<int>(i) == selected ? 1 : 0, cleanText(cb->getItem(i)));
+		};
+		if(!g->is_siding) {
+			items(L"deckitem", g->cbDBDecks);
+			items(L"lfitem", g->cbDBLFList);
+			items(L"typeitem", g->cbCardType);
+		}
+		if(g->showingcard && !g->is_siding) {
+			const auto st = db.CompanionState(g->showingcard);
+			out += epro::format(L"cardstate\t{}\t{}\t{}\t{}\t{}\t{}\n", g->showingcard, st.in_main, st.in_extra,
+								st.in_side, st.limit, st.can_add ? 1 : 0);
+		}
+	}
+	if(g->dInfo.isInDuel) {
+		auto& f = g->dField;
+		auto list = [&](const wchar_t* kind, irr::gui::IGUIElement* window, const std::vector<ygo::ClientCard*>& cards) {
+			out += epro::format(L"cardlist\t{}\t{}\n", kind, cleanText(window->getText()));
+			for(size_t i = 0; i < cards.size(); i++) {
+				const auto* c = cards[i];
+				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
+									static_cast<int>(c->location));
+			}
+		};
+		if(reallyVisible(g->wCardSelect))
+			list(L"select", g->wCardSelect, f.selectable_cards);
+		else if(reallyVisible(g->wCardDisplay))
+			list(L"display", g->wCardDisplay, f.display_cards);
+	}
 	for(size_t i = 0; i < controls.size(); i++) {
 		const auto& c = controls[i];
 		if(!c.element || !reallyVisible(c.element))
@@ -1255,6 +1317,128 @@ void dualScreenClickIndex(int index) {
 	clickElement(controls[index].element);
 }
 
+void dualScreenSelectCombo(int which, int index) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->is_building || g->is_siding)
+		return;
+	irr::gui::IGUIComboBox* cb = which == 0 ? g->cbDBDecks : which == 1 ? g->cbDBLFList : g->cbCardType;
+	if(index < 0 || index >= static_cast<int>(cb->getItemCount()))
+		return;
+	cb->setSelected(index);
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_GUI_EVENT;
+	ev.GUIEvent.Caller = cb;
+	ev.GUIEvent.Element = nullptr;
+	ev.GUIEvent.EventType = irr::gui::EGET_COMBO_BOX_CHANGED;
+	cb->getParent()->OnEvent(ev);
+	if(which == 2)
+		g->deckBuilder.StartFilter();
+}
+
+void dualScreenDeckCard(int op) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->is_building || !g->showingcard)
+		return;
+	if(op == 2)
+		g->deckBuilder.CompanionRemove(g->showingcard);
+	else
+		g->deckBuilder.CompanionAdd(g->showingcard, op == 1);
+}
+
+void dualScreenPile(int which) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel || which < 0 || which > 7)
+		return;
+	// Same as the F1-F8 hotkeys: own GY, banished, Extra, materials, then the opponent's
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_KEY_INPUT_EVENT;
+	ev.KeyInput.Key = static_cast<irr::EKEY_CODE>(irr::KEY_F1 + which);
+	ev.KeyInput.PressedDown = false;
+	g->device->postEventFromUser(ev);
+}
+
+void dualScreenPickCard(int index, bool info_only) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel)
+		return;
+	auto& f = g->dField;
+	const bool select = reallyVisible(g->wCardSelect);
+	const bool display = !select && reallyVisible(g->wCardDisplay);
+	if(!select && !display)
+		return;
+	const auto& cards = select ? f.selectable_cards : f.display_cards;
+	if(index < 0 || index >= static_cast<int>(cards.size()))
+		return;
+	if(info_only || display) {
+		if(cards[index]->code)
+			g->ShowCardInfo(cards[index]->code);
+		return;
+	}
+	// The window shows 5 cards at a time; scroll so the card is in view, then press its slot
+	auto* bar = g->scrCardList;
+	int pos = std::min(index * 10, bar->getMax());
+	pos -= pos % 10;
+	bar->setPos(pos);
+	const int slot = index - pos / 10;
+	if(slot < 0 || slot > 4)
+		return;
+	clickElement(g->btnCardSelect[slot]);
+}
+
+void dualScreenOpenPile(int location) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel)
+		return;
+	auto& f = g->dField;
+	const std::vector<ygo::ClientCard*>* pile = nullptr;
+	switch(location) {
+		case LOCATION_DECK: pile = &f.deck[0]; break;
+		case LOCATION_GRAVE: pile = &f.grave[0]; break;
+		case LOCATION_REMOVED: pile = &f.remove[0]; break;
+		case LOCATION_EXTRA: pile = &f.extra[0]; break;
+		default: return;
+	}
+	const auto msg = g->dInfo.curMsg;
+	const bool can_act = msg == MSG_SELECT_IDLECMD || msg == MSG_SELECT_BATTLECMD || msg == MSG_SELECT_CHAIN;
+	if(!can_act || pile->empty()) {
+		// Nothing to do with it right now: just show the cards (like F1-F3)
+		if(location != LOCATION_DECK)
+			f.ShowPileDisplayCards(location, 0);
+		return;
+	}
+	// Same as clicking the pile on the field: offers Special Summon / Activate / List
+	int command_flag = 0;
+	for(auto* pcard : *pile)
+		command_flag |= pcard->cmdFlag;
+	if(location != LOCATION_DECK || g->dInfo.isSingleMode)
+		command_flag |= COMMAND_LIST;
+	if(!command_flag)
+		return;
+	f.command_controler = 0;
+	f.command_location = location;
+	f.command_sequence = 0;
+	f.list_command = 1;
+	f.ShowMenu(command_flag, 0, 0);
+}
+
+void dualScreenRequestImage(int code) {
+	const auto image = loadCardImageBytes(static_cast<uint32_t>(code));
+	JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenCardImage", JPARAMS(JINT JARRAY(JBYTE))JVOID);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return;
+	}
+	jbyteArray jimage = nullptr;
+	if(!image.empty()) {
+		jimage = jni.env->NewByteArray(static_cast<jsize>(image.size()));
+		jni.env->SetByteArrayRegion(jimage, 0, static_cast<jsize>(image.size()), reinterpret_cast<const jbyte*>(image.data()));
+	}
+	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jint>(code), jimage);
+	if(jimage)
+		jni.env->DeleteLocalRef(jimage);
+}
+
 void dualScreenOpenSearch() {
 	auto* g = ygo::mainGame;
 	if(!g || !g->is_building || !reallyVisible(g->ebCardName))
@@ -1339,6 +1523,36 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenTogglePanel(
 		JNIEnv* env, jclass thiz) {
 		porting::dualScreenQueue([]() { porting::dualScreenTogglePanel(); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenCombo(
+		JNIEnv* env, jclass thiz, jint which, jint index) {
+		porting::dualScreenQueue([which, index]() { porting::dualScreenSelectCombo(which, index); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenDeckCard(
+		JNIEnv* env, jclass thiz, jint op) {
+		porting::dualScreenQueue([op]() { porting::dualScreenDeckCard(op); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPile(
+		JNIEnv* env, jclass thiz, jint which) {
+		porting::dualScreenQueue([which]() { porting::dualScreenPile(which); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPickCard(
+		JNIEnv* env, jclass thiz, jint index, jboolean info_only) {
+		porting::dualScreenQueue([index, info_only]() { porting::dualScreenPickCard(index, info_only); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenOpenPile(
+		JNIEnv* env, jclass thiz, jint location) {
+		porting::dualScreenQueue([location]() { porting::dualScreenOpenPile(location); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenRequestImage(
+		JNIEnv* env, jclass thiz, jint code) {
+		porting::dualScreenQueue([code]() { porting::dualScreenRequestImage(code); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSearch(

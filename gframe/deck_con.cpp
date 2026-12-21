@@ -131,7 +131,71 @@ bool DeckBuilder::SetCurrentDeckFromFile(epro::path_stringview file, bool separa
 	if(!DeckManager::LoadDeckFromFile(file, tmp, separated, rituals_in_extra))
 		return false;
 	SetCurrentDeck(std::move(tmp));
+	saved_signature = DeckSignature();
 	return true;
+}
+uint64_t DeckBuilder::DeckSignature() const {
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+	for(auto* plist : { &current_deck.main, &current_deck.extra, &current_deck.side }) {
+		mix(plist->size() + 0x9e3779b9);
+		for(auto* pcard : *plist)
+			mix(pcard->code);
+	}
+	return h;
+}
+bool DeckBuilder::CompanionAdd(uint32_t code, bool side) {
+	if(mainGame->is_siding)
+		return false;
+	auto pointer = gDataManager->GetCardData(code);
+	if(!pointer || (!gGameConfig->ignoreDeckContents && !check_limit(pointer)))
+		return false;
+	if(side)
+		return push_side(pointer, -1, gGameConfig->ignoreDeckContents);
+	return push_main(pointer, -1, gGameConfig->ignoreDeckContents) ||
+		push_extra(pointer, -1, gGameConfig->ignoreDeckContents) ||
+		push_side(pointer);
+}
+bool DeckBuilder::CompanionRemove(uint32_t code) {
+	if(mainGame->is_siding)
+		return false;
+	auto find_last = [code](const Deck::Vector& v) -> int {
+		for(int i = static_cast<int>(v.size()) - 1; i >= 0; --i)
+			if(v[i]->code == code)
+				return i;
+		return -1;
+	};
+	int seq;
+	if((seq = find_last(current_deck.main)) >= 0) {
+		pop_main(seq);
+		return true;
+	}
+	if((seq = find_last(current_deck.extra)) >= 0) {
+		pop_extra(seq);
+		return true;
+	}
+	if((seq = find_last(current_deck.side)) >= 0) {
+		pop_side(seq);
+		return true;
+	}
+	return false;
+}
+DeckBuilder::CompanionCardState DeckBuilder::CompanionState(uint32_t code) {
+	CompanionCardState ret;
+	auto pointer = gDataManager->GetCardData(code);
+	if(!pointer)
+		return ret;
+	for(auto* c : current_deck.main) ret.in_main += c->code == code;
+	for(auto* c : current_deck.extra) ret.in_extra += c->code == code;
+	for(auto* c : current_deck.side) ret.in_side += c->code == code;
+	if(filterList) {
+		ret.limit = filterList->whitelist ? 0 : 3;
+		auto it = filterList->GetLimitationIterator(pointer);
+		if(it != filterList->content.end())
+			ret.limit = it->second;
+		ret.can_add = gGameConfig->ignoreDeckContents || check_limit(pointer);
+	}
+	return ret;
 }
 void DeckBuilder::ImportDeck() {
 	const wchar_t* deck_string = Utils::OSOperator->getTextFromClipboard();
@@ -262,6 +326,7 @@ bool DeckBuilder::OnEvent(const irr::SEvent& event) {
 			case BUTTON_SAVE_DECK: {
 				int sel = mainGame->cbDBDecks->getSelected();
 				if(sel >= 0 && DeckManager::SaveDeck(Utils::ToPathString(mainGame->cbDBDecks->getItem(sel)), current_deck)) {
+					saved_signature = DeckSignature();
 					mainGame->stACMessage->setText(gDataManager->GetSysString(1335).data());
 					mainGame->PopupElement(mainGame->wACMessage, 20);
 				}
@@ -290,6 +355,7 @@ bool DeckBuilder::OnEvent(const irr::SEvent& event) {
 					mainGame->cbDBDecks->setSelected(mainGame->cbDBDecks->getItemCount() - 1);
 				}
 				if(DeckManager::SaveDeck(Utils::ToPathString(dname), current_deck)) {
+					saved_signature = DeckSignature();
 					mainGame->stACMessage->setText(gDataManager->GetSysString(1335).data());
 					mainGame->PopupElement(mainGame->wACMessage, 20);
 				}

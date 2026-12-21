@@ -75,6 +75,17 @@ public:
 	}
 	void StartFilter(bool force_refresh = false);
 	void RefreshCurrentDeck();
+	/* Second-screen helpers (Android dual screen companion) */
+	bool CompanionAdd(uint32_t code, bool side);
+	bool CompanionRemove(uint32_t code);
+	struct CompanionCardState {
+		int in_main = 0, in_extra = 0, in_side = 0, limit = 3;
+		bool can_add = false;
+	};
+	CompanionCardState CompanionState(uint32_t code);
+	uint64_t DeckSignature() const;
+	uint64_t saved_signature = 0;
+	bool IsDirty() const { return DeckSignature() != saved_signature; }
 private:
 	void GetHoveredCard();
 	bool FiltersChanged();

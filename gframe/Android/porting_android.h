@@ -81,6 +81,12 @@ void dualScreenSetActive(bool active);
 void dualScreenQueue(std::function<void()> fn);
 void dualScreenClickIndex(int index);
 void dualScreenOpenSearch();
+void dualScreenSelectCombo(int which, int index);
+void dualScreenDeckCard(int op);
+void dualScreenPile(int which);
+void dualScreenPickCard(int index, bool info_only);
+void dualScreenOpenPile(int location);
+void dualScreenRequestImage(int code);
 void dualScreenSetNintendoLayout(bool nintendo);
 void dualScreenTogglePanel();
 /** True while the side panel is hidden and the field should fill the game screen. **/
