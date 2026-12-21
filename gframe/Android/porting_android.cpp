@@ -737,7 +737,7 @@ void dualScreenClearChat() {
 namespace {
 
 enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK, DG_MENU };
-enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R, DR_SAVE };
+enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R, DR_SAVE, DR_FILTER, DR_DANGER, DR_EXIT, DR_MORE };
 enum DualFlags : int { DF_ENABLED = 1, DF_PRESSED = 2, DF_CURRENT = 4, DF_INERT = 8, DF_TOGGLE = 16 };
 
 struct DualControl {
@@ -812,22 +812,25 @@ std::vector<DualControl> collectControls() {
 	add(g->btnChainAlways, DG_DUEL);
 	add(g->btnChainWhenAvail, DG_DUEL);
 	add(g->btnRestartSingle, DG_DUEL);
-	add(g->btnLeaveGame, g->is_building ? DG_DECK : DG_DUEL);
+	if(g->is_building)
+		add(g->btnLeaveGame, DG_DECK, DR_EXIT);
+	else
+		add(g->btnLeaveGame, DG_DUEL);
 	// Deck editor
 	add(g->btnSaveDeck, DG_DECK, DR_SAVE);
 	add(g->btnSaveDeckAs, DG_DECK);
 	add(g->btnRenameDeck, DG_DECK);
-	add(g->btnSortDeck, DG_DECK);
-	add(g->btnShuffleDeck, DG_DECK);
-	add(g->btnClearDeck, DG_DECK);
-	add(g->btnDeleteDeck, DG_DECK);
+	add(g->btnSortDeck, DG_DECK, DR_MORE);
+	add(g->btnShuffleDeck, DG_DECK, DR_MORE);
+	add(g->btnClearDeck, DG_DECK, DR_DANGER);
+	add(g->btnDeleteDeck, DG_DECK, DR_DANGER);
 	add(g->btnHandTest, DG_DECK);
 	add(g->btnSideOK, DG_DECK);
 	add(g->btnSideShuffle, DG_DECK);
 	add(g->btnSideSort, DG_DECK);
 	add(g->btnSideReload, DG_DECK);
-	add(g->btnYdkeManage, DG_DECK);
-	add(g->btnClearFilter, DG_DECK);
+	add(g->btnYdkeManage, DG_DECK, DR_MORE);
+	add(g->btnClearFilter, DG_DECK, DR_FILTER);
 	// Main menu
 	add(g->btnOnlineMode, DG_MENU);
 	add(g->btnLanMode, DG_MENU);
@@ -1178,10 +1181,20 @@ void sendSnapshot() {
 		const std::wstring name = sel >= 0 ? cleanText(g->cbDBDecks->getItem(sel)) : L"";
 		const int lf = g->cbDBLFList->getSelected();
 		const std::wstring lfname = lf >= 0 ? cleanText(g->cbDBLFList->getItem(lf)) : L"";
-		out += epro::format(L"deckinfo\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+		out += epro::format(L"deckinfo\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
 							name, db.IsDirty() ? 1 : 0, deck.main.size(), db.main_monster_count, db.main_spell_count,
 							db.main_trap_count, deck.extra.size(), db.extra_fusion_count, db.extra_synchro_count,
-							db.extra_xyz_count, db.extra_link_count, deck.side.size(), lfname);
+							db.extra_xyz_count, db.extra_link_count, deck.side.size(), lfname, cleanText(g->ebDeckname->getText()));
+		// the deck itself and the first search results, as card codes for picture grids
+		for(auto* c : deck.main)
+			out += epro::format(L"deckcard\t0\t{}\n", c->code);
+		for(auto* c : deck.extra)
+			out += epro::format(L"deckcard\t1\t{}\n", c->code);
+		for(auto* c : deck.side)
+			out += epro::format(L"deckcard\t2\t{}\n", c->code);
+		out += epro::format(L"resultcount\t{}\n", db.results.size());
+		for(size_t i = 0; i < db.results.size() && i < 150; i++)
+			out += epro::format(L"result\t{}\n", db.results[i]->code);
 		auto items = [&](const wchar_t* kind, irr::gui::IGUIComboBox* cb) {
 			const int selected = cb->getSelected();
 			for(irr::u32 i = 0; i < cb->getItemCount(); i++)
@@ -1320,14 +1333,29 @@ void dualScreenSelectCombo(int which, int index) {
 		g->deckBuilder.StartFilter();
 }
 
-void dualScreenDeckCard(int op) {
+void dualScreenDeckCard(int op, int code) {
 	auto* g = ygo::mainGame;
-	if(!g || !g->is_building || !g->showingcard)
+	if(!g || !g->is_building)
 		return;
-	if(op == 2)
-		g->deckBuilder.CompanionRemove(g->showingcard);
-	else
-		g->deckBuilder.CompanionAdd(g->showingcard, op == 1);
+	const uint32_t target = code ? static_cast<uint32_t>(code) : g->showingcard;
+	if(!target)
+		return;
+	switch(op) {
+		case 0: g->deckBuilder.CompanionAdd(target, false); break;
+		case 1: g->deckBuilder.CompanionAdd(target, true); break;
+		case 2: g->deckBuilder.CompanionRemove(target); break;
+		case 3: g->ShowCardInfo(target); break; // just look at it
+		default: break;
+	}
+}
+
+void dualScreenEditDeckName() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->is_building || g->is_siding)
+		return;
+	// Same as tapping the name box on the game screen; Save as / Rename then use it
+	g->env->setFocus(g->ebDeckname);
+	showInputDialog(BufferIO::EncodeUTF8(g->ebDeckname->getText()));
 }
 
 void dualScreenPile(int which) {
@@ -1564,8 +1592,13 @@ extern "C" {
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenDeckCard(
-		JNIEnv* env, jclass thiz, jint op) {
-		porting::dualScreenQueue([op]() { porting::dualScreenDeckCard(op); });
+		JNIEnv* env, jclass thiz, jint op, jint code) {
+		porting::dualScreenQueue([op, code]() { porting::dualScreenDeckCard(op, code); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenEditDeckName(
+		JNIEnv* env, jclass thiz) {
+		porting::dualScreenQueue([]() { porting::dualScreenEditDeckName(); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPile(
