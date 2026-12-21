@@ -87,6 +87,8 @@ void dualScreenPile(int which);
 void dualScreenPickCard(int index, bool info_only);
 void dualScreenOpenPile(int location);
 void dualScreenRequestImage(int code);
+/** Replaces the game screen backgrounds with the companion theme (empty: restore the skin's). **/
+void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height);
 void dualScreenSetNintendoLayout(bool nintendo);
 void dualScreenTogglePanel();
 /** True while the side panel is hidden and the field should fill the game screen. **/

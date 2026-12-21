@@ -1439,6 +1439,54 @@ void dualScreenRequestImage(int code) {
 		jni.env->DeleteLocalRef(jimage);
 }
 
+namespace {
+irr::video::ITexture* dual_bg = nullptr;
+irr::video::ITexture* dual_bg_orig[4] = {};
+bool dual_bg_saved = false;
+}
+
+void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->driver)
+		return;
+	auto& im = g->imageManager;
+	irr::video::ITexture** slots[4] = { &im.tBackGround, &im.tBackGround_menu, &im.tBackGround_deck, &im.tBackGround_duel_topdown };
+	if(dual_bg) {
+		// Put the skin's own backgrounds back, unless the game has reloaded them meanwhile
+		bool ours = false;
+		for(int i = 0; i < 4; i++) {
+			if(*slots[i] == dual_bg) {
+				*slots[i] = dual_bg_orig[i];
+				ours = true;
+			}
+		}
+		if(!ours)
+			dual_bg_saved = false;
+		g->driver->removeTexture(dual_bg);
+		dual_bg = nullptr;
+	}
+	if(pixels.empty() || width <= 0 || height <= 0)
+		return;
+	if(!dual_bg_saved) {
+		for(int i = 0; i < 4; i++)
+			dual_bg_orig[i] = *slots[i];
+		dual_bg_saved = true;
+	}
+	auto* image = g->driver->createImageFromData(irr::video::ECF_A8R8G8B8,
+												 irr::core::dimension2d<irr::u32>(width, height), pixels.data(), false, false);
+	if(!image)
+		return;
+	dual_bg = g->driver->addTexture("dual_screen_background", image);
+	image->drop();
+	if(!dual_bg)
+		return;
+	for(int i = 0; i < 4; i++) {
+		if(i == 3 && !dual_bg_orig[3])
+			continue; // no top-down background in this skin: keep using the normal one
+		*slots[i] = dual_bg;
+	}
+}
+
 void dualScreenOpenSearch() {
 	auto* g = ygo::mainGame;
 	if(!g || !g->is_building || !reallyVisible(g->ebCardName))
@@ -1553,6 +1601,21 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenRequestImage(
 		JNIEnv* env, jclass thiz, jint code) {
 		porting::dualScreenQueue([code]() { porting::dualScreenRequestImage(code); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetBackground(
+		JNIEnv* env, jclass thiz, jintArray pixels, jint width, jint height) {
+		std::vector<uint32_t> data;
+		if(pixels) {
+			const auto len = env->GetArrayLength(pixels);
+			if(len == width * height) {
+				data.resize(static_cast<size_t>(len));
+				env->GetIntArrayRegion(pixels, 0, len, reinterpret_cast<jint*>(data.data()));
+			}
+		}
+		porting::dualScreenQueue([data = std::move(data), width, height]() mutable {
+			porting::dualScreenSetBackground(std::move(data), width, height);
+		});
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSearch(
