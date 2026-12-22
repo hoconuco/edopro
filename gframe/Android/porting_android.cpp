@@ -908,6 +908,7 @@ struct PadState {
 	float cx = -1, cy = -1;   // cursor in window pixels
 	float wheel_acc = 0;
 	bool lmb = false, rmb = false;
+	bool moving = false;
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -1116,6 +1117,76 @@ int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
 	return irr_input_handler ? irr_input_handler(app, event) : 0;
 }
 
+// When the stick is let go near a card, the cursor settles on it: fewer tiny corrections.
+void snapCursorToCard() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel || !g->camera)
+		return;
+	auto& f = g->dField;
+	auto* coll = g->smgr->getSceneCollisionManager();
+	const float radius = g->window_size.Height / 9.f;
+	float best = radius * radius;
+	irr::core::position2di target(-1, -1);
+	auto consider = [&](irr::core::position2di p) {
+		const float dx = p.X - pad.cx, dy = p.Y - pad.cy;
+		const float d = dx * dx + dy * dy;
+		if(d < best) {
+			best = d;
+			target = p;
+		}
+	};
+	auto field_card = [&](ygo::ClientCard* c) {
+		if(c)
+			consider(coll->getScreenCoordinatesFrom3DPosition(c->curPos, g->camera));
+	};
+	for(int p = 0; p < 2; p++) {
+		for(auto* c : f.hand[p])
+			if(c && c->hand_collision.isValid())
+				consider(c->hand_collision.getCenter());
+		for(auto* c : f.mzone[p])
+			field_card(c);
+		for(auto* c : f.szone[p])
+			field_card(c);
+		for(auto* pile : { &f.deck[p], &f.grave[p], &f.remove[p], &f.extra[p] })
+			if(!pile->empty())
+				field_card(pile->back());
+	}
+	if(target.X < 0)
+		return;
+	pad.cx = static_cast<float>(target.X);
+	pad.cy = static_cast<float>(target.Y);
+	postMouse(irr::EMIE_MOUSE_MOVED);
+}
+
+// Fetch pictures before they're needed: everything visible in a duel, the deck and the
+// first search results in the deck editor. The downloader skips what it already has.
+void prefetchImages() {
+	auto* g = ygo::mainGame;
+	if(!g || !ygo::gImageDownloader)
+		return;
+	auto want = [](uint32_t code) {
+		if(code && ygo::gImageDownloader->GetDownloadStatus(code, ygo::imgType::ART) == ygo::ImageDownloader::downloadStatus::NONE)
+			ygo::gImageDownloader->AddToDownloadQueue(code, ygo::imgType::ART);
+	};
+	if(g->dInfo.isInDuel) {
+		auto& f = g->dField;
+		for(int p = 0; p < 2; p++)
+			for(auto* pile : { &f.deck[p], &f.hand[p], &f.mzone[p], &f.szone[p], &f.grave[p], &f.remove[p], &f.extra[p] })
+				for(auto* c : *pile)
+					if(c)
+						want(c->code);
+	} else if(g->is_building) {
+		const auto& deck = g->deckBuilder.GetCurrentDeck();
+		for(auto* v : { &deck.main, &deck.extra, &deck.side })
+			for(auto* c : *v)
+				want(c->code);
+		const auto& results = g->deckBuilder.results;
+		// only the first screenful: image hosts don't like big bursts
+		for(size_t i = 0; i < results.size() && i < 40; i++)
+			want(results[i]->code);
+	}
+}
+
 void updateCursor(uint32_t delta_ms) {
 	if(!dual_controller)
 		return;
@@ -1138,6 +1209,10 @@ void updateCursor(uint32_t delta_ms) {
 		pad.cx = std::min(std::max(pad.cx + mx * speed * delta_ms, 0.f), size.Width - 1.f);
 		pad.cy = std::min(std::max(pad.cy + my * speed * delta_ms, 0.f), size.Height - 1.f);
 		postMouse(irr::EMIE_MOUSE_MOVED);
+		pad.moving = true;
+	} else if(pad.moving) {
+		pad.moving = false;
+		snapCursorToCard();
 	}
 	// Right stick scrolls lists and card text
 	const float ry = dead(pad.ry);
@@ -1364,8 +1439,18 @@ void dualScreenFrame(uint32_t delta_ms) {
 	}
 	updateCursor(delta_ms);
 	updateParking();
-	if(dual_active)
+	static uint32_t since_snapshot = 1000, since_prefetch = 0;
+	since_snapshot += delta_ms;
+	since_prefetch += delta_ms;
+	// ~20 updates a second is plenty for the companion and keeps the game loop light
+	if(dual_active && since_snapshot >= 50) {
+		since_snapshot = 0;
 		sendSnapshot();
+	}
+	if(dual_active && since_prefetch >= 1500) {
+		since_prefetch = 0;
+		prefetchImages();
+	}
 }
 
 void dualScreenSetActive(bool active) {
