@@ -91,6 +91,7 @@ void dualScreenRequestImage(int code);
 /** Replaces the game screen backgrounds with the companion theme (empty: restore the skin's). **/
 void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height, bool menu);
 void dualScreenChat();
+void dualScreenSetKeyboard(bool open);
 void dualScreenSetNintendoLayout(bool nintendo);
 void dualScreenTogglePanel();
 /** True while the side panel is hidden and the field should fill the game screen. **/

@@ -349,6 +349,22 @@ void displayKeyboard(bool pShow) {
 }
 
 void showInputDialog(epro::path_stringview current) {
+	// Tell the companion keyboard what kind of box this is: 1 = password, 2 = numbers only
+	if(auto* focus = ygo::mainGame ? ygo::mainGame->env->getFocus() : nullptr) {
+		if(focus->getType() == irr::gui::EGUIET_EDIT_BOX) {
+			int flags = 0;
+			if(static_cast<irr::gui::IGUIEditBox*>(focus)->isPasswordBox())
+				flags |= 1;
+			const auto id = focus->getID();
+			if(id == ygo::EDITBOX_NUMERIC || id == ygo::EDITBOX_PORT_BOX)
+				flags |= 2;
+			jmethodID hint = jnienv->GetMethodID(nativeActivity, "dualScreenKeyboardHint", JPARAMS(JINT)JVOID);
+			if(hint)
+				jnienv->CallVoidMethod(app_global->activity->clazz, hint, static_cast<jint>(flags));
+			else
+				jnienv->ExceptionClear();
+		}
+	}
 	jmethodID showdialog = jnienv->GetMethodID(nativeActivity, "showDialog", JPARAMS(JSTRING)JVOID);
 
 	if(showdialog == 0) {
@@ -946,6 +962,7 @@ void setControllerActive(bool active) {
 }
 
 std::atomic_bool dual_nav{ false }; // controller is on the companion screen's buttons
+std::atomic_bool dual_keyboard{ false }; // the companion's keyboard is open: every button types
 
 void setNavActive(bool active) {
 	if(dual_nav.exchange(active) == active)
@@ -965,6 +982,31 @@ void handlePadButton(int32_t keycode, bool down) {
 			case AKEYCODE_BUTTON_Y: keycode = AKEYCODE_BUTTON_X; break;
 			default: break;
 		}
+	}
+	// Keyboard open on the companion screen: all buttons belong to it
+	if(dual_active && dual_keyboard) {
+		if(!down)
+			return;
+		const wchar_t* cmd = nullptr;
+		switch(keycode) {
+			case AKEYCODE_DPAD_UP: cmd = L"up"; break;
+			case AKEYCODE_DPAD_DOWN: cmd = L"down"; break;
+			case AKEYCODE_DPAD_LEFT: cmd = L"left"; break;
+			case AKEYCODE_DPAD_RIGHT: cmd = L"right"; break;
+			case AKEYCODE_BUTTON_A: case AKEYCODE_DPAD_CENTER: cmd = L"press"; break;
+			case AKEYCODE_BUTTON_B: cmd = L"kb:backspace"; break;
+			case AKEYCODE_BUTTON_X: cmd = L"kb:cancel"; break;
+			case AKEYCODE_BUTTON_Y: case AKEYCODE_BUTTON_START: cmd = L"kb:enter"; break;
+			case AKEYCODE_BUTTON_L1: cmd = L"kb:left"; break;
+			case AKEYCODE_BUTTON_R1: cmd = L"kb:right"; break;
+			case AKEYCODE_BUTTON_L2: cmd = L"kb:page"; break;
+			case AKEYCODE_BUTTON_R2: cmd = L"kb:shift"; break;
+			case AKEYCODE_BUTTON_SELECT: cmd = L"kb:space"; break;
+			default: break;
+		}
+		if(cmd)
+			callDualString("dualScreenNav", cmd);
+		return;
 	}
 	// With the companion screen up, the D-pad drives its buttons and the left stick the
 	// cursor on the game screen; whichever was used last decides what A/B/X do.
@@ -1458,6 +1500,10 @@ void dualScreenSetActive(bool active) {
 	dual_last_snapshot.clear(); // resend everything to a freshly created screen
 }
 
+void dualScreenSetKeyboard(bool open) {
+	dual_keyboard = open;
+}
+
 void dualScreenSetNintendoLayout(bool nintendo) {
 	dual_nintendo = nintendo;
 }
@@ -1821,6 +1867,11 @@ extern "C" {
 		porting::dualScreenQueue([data = std::move(data), width, height, menu]() mutable {
 			porting::dualScreenSetBackground(std::move(data), width, height, menu);
 		});
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetKeyboard(
+		JNIEnv* env, jclass thiz, jboolean open) {
+		porting::dualScreenSetKeyboard(open);
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenChat(
