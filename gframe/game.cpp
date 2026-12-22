@@ -1974,7 +1974,7 @@ static const auto defaultProjection = BuildProjectionMatrix(CAMERA_LEFT, CAMERA_
 // The view is nudged down so your own hand stays fully on screen.
 static irr::core::matrix4 BuildWideFieldProjection(float aspect) {
 	constexpr float zoom = 0.87f;
-	constexpr float center_x = 0.0f;
+	constexpr float center_x = -0.035f; // nudges the field right to sit centred on the Duo's top screen
 	constexpr float center_y = -0.06f;
 	const float height = (CAMERA_TOP - CAMERA_BOTTOM) * zoom;
 	const float width = height * aspect;

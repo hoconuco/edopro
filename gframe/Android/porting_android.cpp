@@ -920,7 +920,8 @@ std::vector<DualControl> collectControls() {
 			if(child->getType() == irr::gui::EGUIET_BUTTON) {
 				const bool known = std::any_of(ret.begin(), ret.end(), [&](const DualControl& c) { return c.element == child; });
 				if(!known) {
-					const bool blank = cleanText(child->getText()).empty();
+					const wchar_t* txt = child->getText();
+					const bool blank = !txt || !*txt;
 					ret.push_back({ child, DG_PROMPT, DR_NONE, blank ? L"OK" : nullptr });
 				}
 			}
