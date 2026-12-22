@@ -774,6 +774,60 @@ bool reallyVisible(irr::gui::IGUIElement* e) {
 	return e && e->isTrulyVisible();
 }
 
+// The game is waiting for a card on the field or in hand to be clicked (no window opens):
+// e.g. "activate this trigger?" -> Yes, then click the card; discard/tribute/target costs.
+bool fieldSelecting() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel || g->dInfo.isReplay || !reallyVisible(g->stHintMsg))
+		return false;
+	if(reallyVisible(g->wCardSelect) || reallyVisible(g->wQuery) || reallyVisible(g->wOptions) ||
+	   reallyVisible(g->wPosSelect) || reallyVisible(g->wMessage) || g->wCmdMenu->isVisible())
+		return false;
+	switch(g->dInfo.curMsg) {
+		case MSG_SELECT_CHAIN: case MSG_SELECT_CARD: case MSG_SELECT_UNSELECT_CARD: case MSG_SELECT_TRIBUTE:
+		case MSG_SELECT_SUM: case MSG_SELECT_COUNTER: case MSG_SELECT_PLACE: case MSG_SELECT_DISFIELD:
+			return true;
+		default:
+			return false;
+	}
+}
+
+std::vector<ygo::ClientCard*> fieldChoices() {
+	auto& f = ygo::mainGame->dField;
+	std::vector<ygo::ClientCard*> ret;
+	const auto& src = ygo::mainGame->dInfo.curMsg == MSG_SELECT_CHAIN ? f.activatable_cards : f.selectable_cards;
+	for(auto* c : src)
+		if(c && std::find(ret.begin(), ret.end(), c) == ret.end())
+			ret.push_back(c);
+	return ret;
+}
+
+// Where a card is drawn on the game screen, to click it like a finger would
+bool cardScreenPos(ygo::ClientCard* c, irr::core::position2di& out) {
+	auto* g = ygo::mainGame;
+	if(!c || !g->camera)
+		return false;
+	if(c->location == LOCATION_HAND && c->hand_collision.isValid()) {
+		out = c->hand_collision.getCenter();
+		return true;
+	}
+	out = g->smgr->getSceneCollisionManager()->getScreenCoordinatesFrom3DPosition(c->curPos, g->camera);
+	return out.X >= 0 && out.Y >= 0;
+}
+
+void clickScreen(irr::core::position2di p) {
+	auto* g = ygo::mainGame;
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_MOUSE_INPUT_EVENT;
+	ev.MouseInput.X = p.X;
+	ev.MouseInput.Y = p.Y;
+	for(auto type : { irr::EMIE_MOUSE_MOVED, irr::EMIE_LMOUSE_PRESSED_DOWN, irr::EMIE_LMOUSE_LEFT_UP }) {
+		ev.MouseInput.Event = type;
+		ev.MouseInput.ButtonStates = type == irr::EMIE_LMOUSE_PRESSED_DOWN ? irr::EMBSM_LEFT : 0;
+		g->device->postEventFromUser(ev);
+	}
+}
+
 std::vector<DualControl> collectControls() {
 	std::vector<DualControl> ret;
 	auto* g = ygo::mainGame;
@@ -1551,6 +1605,17 @@ void sendSnapshot() {
 			list(L"select", g->wCardSelect, f.selectable_cards);
 		else if(reallyVisible(g->wCardDisplay))
 			list(L"display", g->wCardDisplay, f.display_cards);
+		else if(fieldSelecting()) {
+			// choices that live on the field: list them so they can be tapped down here
+			const auto cards = fieldChoices();
+			if(cards.empty())
+				out += epro::format(L"prompt\t{}\n", cleanText(g->stHintMsg->getText()));
+			else
+				list(L"field", g->stHintMsg, cards);
+			const bool can_cancel = g->dInfo.curMsg == MSG_SELECT_CHAIN ? !f.chain_forced : false;
+			if(can_cancel && !reallyVisible(g->btnCancelOrFinish))
+				out += L"fieldcancel\n";
+		}
 	}
 	for(size_t i = 0; i < controls.size(); i++) {
 		const auto& c = controls[i];
@@ -1717,8 +1782,26 @@ void dualScreenPickCard(int index, bool info_only) {
 	auto& f = g->dField;
 	const bool select = reallyVisible(g->wCardSelect);
 	const bool display = !select && reallyVisible(g->wCardDisplay);
-	if(!select && !display)
+	if(!select && !display) {
+		if(!fieldSelecting())
+			return;
+		if(index < 0) { // "Don't activate" / cancel, same as a right click
+			f.CancelOrFinish();
+			return;
+		}
+		const auto cards = fieldChoices();
+		if(index >= static_cast<int>(cards.size()))
+			return;
+		if(info_only) {
+			if(cards[index]->code)
+				g->ShowCardInfo(cards[index]->code);
+			return;
+		}
+		irr::core::position2di p;
+		if(cardScreenPos(cards[index], p))
+			clickScreen(p);
 		return;
+	}
 	const auto& cards = select ? f.selectable_cards : f.display_cards;
 	if(index < 0 || index >= static_cast<int>(cards.size()))
 		return;
