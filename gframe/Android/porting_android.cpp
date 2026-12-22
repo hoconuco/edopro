@@ -1601,6 +1601,25 @@ void sendSnapshot() {
 									static_cast<int>(c->location));
 			}
 		};
+		// what the game is waiting for, shown small on the companion while it waits (for bug reports)
+		{
+			const auto msg = g->dInfo.curMsg;
+			if(msg >= MSG_SELECT_BATTLECMD && msg <= MSG_SORT_CHAIN && msg != MSG_SELECT_IDLECMD && msg != MSG_SELECT_BATTLECMD) {
+				std::wstring vis;
+				auto chk = [&](irr::gui::IGUIElement* e, const wchar_t* n) {
+					if(e && e->isVisible())
+						vis += epro::format(L" {}{}", n, reallyVisible(e) ? L"" : L"(hidden)");
+				};
+				chk(g->wQuery, L"query"); chk(g->wOptions, L"options"); chk(g->wPosSelect, L"pos");
+				chk(g->wCardSelect, L"select"); chk(g->wCardDisplay, L"display"); chk(g->wMessage, L"message");
+				chk(g->wANNumber, L"number"); chk(g->wANCard, L"cardname"); chk(g->wANAttribute, L"attribute");
+				chk(g->wANRace, L"type"); chk(g->wFTSelect, L"ft"); chk(g->wCmdMenu, L"menu");
+				chk(g->btnCancelOrFinish, L"cancel"); chk(g->stHintMsg, L"hint");
+				out += epro::format(L"dbg\tmsg {} sel {} act {} fade {}{} {}\n", static_cast<int>(msg), f.selectable_cards.size(),
+									f.activatable_cards.size(), g->fadingList.size(), vis,
+									reallyVisible(g->stHintMsg) ? cleanText(g->stHintMsg->getText()) : L"");
+			}
+		}
 		if(reallyVisible(g->wCardSelect))
 			list(L"select", g->wCardSelect, f.selectable_cards);
 		else if(reallyVisible(g->wCardDisplay))
