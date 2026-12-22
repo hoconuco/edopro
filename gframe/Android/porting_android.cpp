@@ -909,6 +909,30 @@ std::vector<DualControl> collectControls() {
 	add(g->btnReplayMode, DG_MENU);
 	add(g->btnDeckEdit, DG_MENU);
 	add(g->btnModeExit, DG_MENU);
+	// Safety net: any other button inside a question window (one the list above doesn't know)
+	// still reaches the bottom screen, so a question can never be left without a way to answer.
+	std::function<void(irr::gui::IGUIElement*)> walk = [&](irr::gui::IGUIElement* e) {
+		const auto& children = e->getChildren();
+		for(auto it = children.begin(); it != children.end(); ++it) {
+			auto* child = *it;
+			if(!child->isVisible() || child->isSubElement()) // skip the windows' own close buttons
+				continue;
+			if(child->getType() == irr::gui::EGUIET_BUTTON) {
+				const bool known = std::any_of(ret.begin(), ret.end(), [&](const DualControl& c) { return c.element == child; });
+				if(!known) {
+					const bool blank = cleanText(child->getText()).empty();
+					ret.push_back({ child, DG_PROMPT, DR_NONE, blank ? L"OK" : nullptr });
+				}
+			}
+			walk(child);
+		}
+	};
+	for(auto* w : { static_cast<irr::gui::IGUIElement*>(g->wQuery), static_cast<irr::gui::IGUIElement*>(g->wOptions),
+				   static_cast<irr::gui::IGUIElement*>(g->wPosSelect), static_cast<irr::gui::IGUIElement*>(g->wFTSelect),
+				   static_cast<irr::gui::IGUIElement*>(g->wMessage), static_cast<irr::gui::IGUIElement*>(g->wANNumber),
+				   static_cast<irr::gui::IGUIElement*>(g->wANCard) })
+		if(w && w->isVisible())
+			walk(w);
 	return ret;
 }
 
@@ -1542,6 +1566,8 @@ void sendSnapshot() {
 		std::wstring text = body ? cleanText(body->getText()) : L"";
 		if(text.empty())
 			text = cleanText(window->getText());
+		if(text.empty())
+			text = L"Make your choice";
 		out += epro::format(L"prompt\t{}\n", text);
 	};
 	prompt(g->wQuery, g->stQMessage);
