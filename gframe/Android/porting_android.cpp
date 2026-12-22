@@ -944,6 +944,14 @@ void setControllerActive(bool active) {
 	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jboolean>(active));
 }
 
+std::atomic_bool dual_nav{ false }; // controller is on the companion screen's buttons
+
+void setNavActive(bool active) {
+	if(dual_nav.exchange(active) == active)
+		return;
+	callDualString("dualScreenNav", active ? L"on" : L"off");
+}
+
 void handlePadButton(int32_t keycode, bool down) {
 	setControllerActive(true);
 	// Android reports buttons by position (Xbox style: A = bottom, B = right, X = left, Y = top).
@@ -957,20 +965,54 @@ void handlePadButton(int32_t keycode, bool down) {
 			default: break;
 		}
 	}
-	if(down) {
-		const wchar_t* name = nullptr;
-		switch(keycode) {
-			case AKEYCODE_BUTTON_A: name = L"A"; break;
-			case AKEYCODE_BUTTON_B: name = L"B"; break;
-			case AKEYCODE_BUTTON_X: name = L"X"; break;
-			case AKEYCODE_BUTTON_Y: name = L"Y"; break;
-			case AKEYCODE_BUTTON_L1: name = L"L"; break;
-			case AKEYCODE_BUTTON_R1: name = L"R"; break;
-			case AKEYCODE_BUTTON_SELECT: name = L"SELECT"; break;
-			default: break;
+	// With the companion screen up, the D-pad drives its buttons and the left stick the
+	// cursor on the game screen; whichever was used last decides what A/B/X do.
+	if(dual_active) {
+		const bool nav_key = keycode == AKEYCODE_DPAD_UP || keycode == AKEYCODE_DPAD_DOWN ||
+							 keycode == AKEYCODE_DPAD_LEFT || keycode == AKEYCODE_DPAD_RIGHT;
+		if(nav_key) {
+			if(down) {
+				setNavActive(true);
+				callDualString("dualScreenNav", keycode == AKEYCODE_DPAD_UP ? L"up" : keycode == AKEYCODE_DPAD_DOWN ? L"down"
+											   : keycode == AKEYCODE_DPAD_LEFT ? L"left" : L"right");
+			}
+			return;
 		}
-		if(name)
-			callDualString("dualScreenPadPressed", name);
+		switch(keycode) {
+			case AKEYCODE_BUTTON_A:
+			case AKEYCODE_DPAD_CENTER:
+				if(dual_nav) {
+					if(down) callDualString("dualScreenNav", L"press");
+					return;
+				}
+				break;
+			case AKEYCODE_BUTTON_B:
+				if(dual_nav) {
+					if(down) setNavActive(false); // back to the field
+					return;
+				}
+				break;
+			case AKEYCODE_BUTTON_X:
+				if(dual_nav) {
+					if(down) callDualString("dualScreenNav", L"hold");
+					return;
+				}
+				break;
+			case AKEYCODE_BUTTON_L2:
+				if(down) callDualString("dualScreenNav", L"tabprev");
+				return;
+			case AKEYCODE_BUTTON_R2:
+				if(down) callDualString("dualScreenNav", L"tabnext");
+				return;
+			case AKEYCODE_BUTTON_SELECT:
+				if(down) setNavActive(!dual_nav); // switch between the field and the buttons below
+				return;
+			case AKEYCODE_BUTTON_START:
+				if(down) callDualString("dualScreenNav", L"start");
+				return;
+			default:
+				break;
+		}
 	}
 	switch(keycode) {
 		case AKEYCODE_DPAD_UP: pad.up = down; break;
@@ -1025,8 +1067,11 @@ int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
 	if(ygo::mainGame) {
 		if(type == AINPUT_EVENT_TYPE_KEY && fromPad && isPadKey(AKeyEvent_getKeyCode(event))) {
 			const auto action = AKeyEvent_getAction(event);
-			if(action == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(event) == 0)
-				handlePadButton(AKeyEvent_getKeyCode(event), true);
+			const auto key = AKeyEvent_getKeyCode(event);
+			const bool dpad = key == AKEYCODE_DPAD_UP || key == AKEYCODE_DPAD_DOWN || key == AKEYCODE_DPAD_LEFT || key == AKEYCODE_DPAD_RIGHT;
+			// holding a D-pad direction keeps moving through the companion's buttons
+			if(action == AKEY_EVENT_ACTION_DOWN && (AKeyEvent_getRepeatCount(event) == 0 || (dpad && dual_active)))
+				handlePadButton(key, true);
 			else if(action == AKEY_EVENT_ACTION_UP)
 				handlePadButton(AKeyEvent_getKeyCode(event), false);
 			return 1;
@@ -1036,15 +1081,37 @@ int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
 			pad.ly = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0);
 			pad.rx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Z, 0);
 			pad.ry = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RZ, 0);
+			const float old_hatx = pad.hatx, old_haty = pad.haty;
 			pad.hatx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_X, 0);
 			pad.haty = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HAT_Y, 0);
-			if(std::abs(pad.lx) > 0.25f || std::abs(pad.ly) > 0.25f || std::abs(pad.ry) > 0.25f ||
+			// analog L2/R2: treat crossing half way as a press
+			{
+				static float old_l2 = 0.f, old_r2 = 0.f;
+				const float l2 = std::max(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_LTRIGGER, 0),
+										  AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_BRAKE, 0));
+				const float r2 = std::max(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RTRIGGER, 0),
+										  AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_GAS, 0));
+				if(l2 > 0.5f && old_l2 <= 0.5f) handlePadButton(AKEYCODE_BUTTON_L2, true);
+				if(r2 > 0.5f && old_r2 <= 0.5f) handlePadButton(AKEYCODE_BUTTON_R2, true);
+				old_l2 = l2;
+				old_r2 = r2;
+			}
+			// some pads report the D-pad as a hat: turn new presses into D-pad keys
+			if(dual_active) {
+				if(pad.hatx < -0.5f && old_hatx >= -0.5f) handlePadButton(AKEYCODE_DPAD_LEFT, true);
+				if(pad.hatx > 0.5f && old_hatx <= 0.5f) handlePadButton(AKEYCODE_DPAD_RIGHT, true);
+				if(pad.haty < -0.5f && old_haty >= -0.5f) handlePadButton(AKEYCODE_DPAD_UP, true);
+				if(pad.haty > 0.5f && old_haty <= 0.5f) handlePadButton(AKEYCODE_DPAD_DOWN, true);
+			}
+			if(std::abs(pad.lx) > 0.25f || std::abs(pad.ly) > 0.25f || std::abs(pad.ry) > 0.25f || std::abs(pad.rx) > 0.25f ||
 			   std::abs(pad.hatx) > 0.5f || std::abs(pad.haty) > 0.5f)
 				setControllerActive(true);
 			return 1;
 		}
-		if(type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN)
+		if(type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
 			setControllerActive(false);
+			setNavActive(false);
+		}
 	}
 	return irr_input_handler ? irr_input_handler(app, event) : 0;
 }
@@ -1057,10 +1124,14 @@ void updateCursor(uint32_t delta_ms) {
 	// Ease-in curve: small tilts for precision, full tilt to cross the screen quickly
 	mx = mx * std::abs(mx);
 	my = my * std::abs(my);
-	if(pad.left || pad.hatx < -0.5f) mx = -0.6f;
-	if(pad.right || pad.hatx > 0.5f) mx = 0.6f;
-	if(pad.up || pad.haty < -0.5f) my = -0.6f;
-	if(pad.down || pad.haty > 0.5f) my = 0.6f;
+	if(mx != 0.f || my != 0.f)
+		setNavActive(false); // the left stick always means the field
+	if(!dual_active) {
+		if(pad.left || pad.hatx < -0.5f) mx = -0.6f;
+		if(pad.right || pad.hatx > 0.5f) mx = 0.6f;
+		if(pad.up || pad.haty < -0.5f) my = -0.6f;
+		if(pad.down || pad.haty > 0.5f) my = 0.6f;
+	}
 	const auto& size = ygo::mainGame->window_size;
 	if(mx != 0.f || my != 0.f) {
 		const float speed = size.Width * 1.1f / 1000.f; // full screen width in ~0.9s
@@ -1070,6 +1141,20 @@ void updateCursor(uint32_t delta_ms) {
 	}
 	// Right stick scrolls lists and card text
 	const float ry = dead(pad.ry);
+	if(dual_active) {
+		// right stick scrolls whatever the companion screen is showing
+		if(ry != 0.f) {
+			pad.wheel_acc += ry * std::abs(ry) * delta_ms * 2.2f;
+			const int px = static_cast<int>(pad.wheel_acc);
+			if(px != 0) {
+				pad.wheel_acc -= px;
+				callDualString("dualScreenNav", epro::format(L"scroll {}", px));
+			}
+		} else {
+			pad.wheel_acc = 0;
+		}
+		return;
+	}
 	if(ry != 0.f) {
 		pad.wheel_acc += -ry * delta_ms / 90.f;
 		while(std::abs(pad.wheel_acc) >= 1.f) {
