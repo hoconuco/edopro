@@ -925,6 +925,8 @@ struct PadState {
 	float wheel_acc = 0;
 	bool lmb = false, rmb = false;
 	bool moving = false;
+	bool hidden = false;   // cursor put away after a while or while the companion has the controller
+	uint32_t idle_ms = 0;
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -942,6 +944,31 @@ void postMouse(irr::EMOUSE_INPUT_EVENT type) {
 	if(type == irr::EMIE_MOUSE_WHEEL)
 		ev.MouseInput.Wheel = pad.wheel_acc > 0 ? 1.f : -1.f;
 	g->device->postEventFromUser(ev);
+}
+
+// Put the cursor away: off screen, so nothing on the game screen stays "hovered" and keeps
+// replacing what the companion screen is showing.
+void hideCursor() {
+	if(pad.hidden || pad.cx < 0)
+		return;
+	pad.hidden = true;
+	auto* g = ygo::mainGame;
+	if(!g || !g->device)
+		return;
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_MOUSE_INPUT_EVENT;
+	ev.MouseInput.Event = irr::EMIE_MOUSE_MOVED;
+	ev.MouseInput.X = -10000;
+	ev.MouseInput.Y = -10000;
+	g->device->postEventFromUser(ev);
+}
+
+void showCursor() {
+	pad.idle_ms = 0;
+	if(!pad.hidden)
+		return;
+	pad.hidden = false;
+	postMouse(irr::EMIE_MOUSE_MOVED);
 }
 
 void setControllerActive(bool active) {
@@ -965,6 +992,8 @@ std::atomic_bool dual_nav{ false }; // controller is on the companion screen's b
 std::atomic_bool dual_keyboard{ false }; // the companion's keyboard is open: every button types
 
 void setNavActive(bool active) {
+	if(active)
+		hideCursor();
 	if(dual_nav.exchange(active) == active)
 		return;
 	callDualString("dualScreenNav", active ? L"on" : L"off");
@@ -1057,6 +1086,8 @@ void handlePadButton(int32_t keycode, bool down) {
 				break;
 		}
 	}
+	if(down && (keycode == AKEYCODE_BUTTON_A || keycode == AKEYCODE_BUTTON_B || keycode == AKEYCODE_DPAD_CENTER))
+		showCursor(); // a click on the field brings the cursor back where it was
 	switch(keycode) {
 		case AKEYCODE_DPAD_UP: pad.up = down; break;
 		case AKEYCODE_DPAD_DOWN: pad.down = down; break;
@@ -1333,6 +1364,7 @@ void updateCursor(uint32_t delta_ms) {
 	}
 	const auto& size = ygo::mainGame->window_size;
 	if(mx != 0.f || my != 0.f) {
+		showCursor();
 		const float speed = size.Width * 1.1f / 1000.f; // full screen width in ~0.9s
 		pad.cx = std::min(std::max(pad.cx + mx * speed * delta_ms, 0.f), size.Width - 1.f);
 		pad.cy = std::min(std::max(pad.cy + my * speed * delta_ms, 0.f), size.Height - 1.f);
@@ -1341,6 +1373,11 @@ void updateCursor(uint32_t delta_ms) {
 	} else if(pad.moving) {
 		pad.moving = false;
 		snapCursorToCard();
+	} else if(!pad.hidden && !pad.lmb && !pad.rmb) {
+		// hide after a few quiet seconds
+		pad.idle_ms += delta_ms;
+		if(pad.idle_ms > 4000)
+			hideCursor();
 	}
 	// Right stick scrolls lists and card text
 	const float ry = dead(pad.ry);
@@ -1830,7 +1867,7 @@ void dualScreenOpenSearch() {
 }
 
 void dualScreenDrawOverlay() {
-	if(!dual_controller || !ygo::mainGame || pad.cx < 0)
+	if(!dual_controller || !ygo::mainGame || pad.cx < 0 || pad.hidden)
 		return;
 	auto* driver = ygo::mainGame->driver;
 	const irr::core::position2di c(static_cast<irr::s32>(pad.cx), static_cast<irr::s32>(pad.cy));
