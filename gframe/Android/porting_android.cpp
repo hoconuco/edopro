@@ -1090,6 +1090,85 @@ void handlePadButton(int32_t keycode, bool down) {
 	}
 }
 
+// The handheld's Back button: close what's on top, step back, or (on the main menu,
+// pressed twice) quit. The companion screen gets the first say (its keyboard, full card
+// view, pickers, the deck editor's unsaved-changes guard).
+bool askCompanionBack() {
+	if(!dual_active)
+		return false;
+	JniAttacher jni;
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenBack", JPARAMS()JBOOL);
+	if(mid == 0) {
+		jni.env->ExceptionClear();
+		return false;
+	}
+	return jni.env->CallBooleanMethod(app_global->activity->clazz, mid) != 0;
+}
+
+void handleBack() {
+	auto* g = ygo::mainGame;
+	if(!g)
+		return;
+	if(dual_keyboard) {
+		callDualString("dualScreenNav", L"kb:cancel");
+		return;
+	}
+	if(askCompanionBack())
+		return;
+	auto press = [](irr::gui::IGUIElement* e) {
+		if(reallyVisible(e) && e->isEnabled()) {
+			clickElement(e);
+			return true;
+		}
+		return false;
+	};
+	// questions first: "No" / "OK"
+	if(press(g->btnNo) || press(g->btnMsgOK) || press(g->btnDisplayOK))
+		return;
+	if(reallyVisible(g->gSettings.window)) {
+		g->HideElement(g->gSettings.window);
+		return;
+	}
+	if(g->dInfo.isInDuel) {
+		if(reallyVisible(g->wCmdMenu)) {
+			g->wCmdMenu->setVisible(false);
+			return;
+		}
+		// cancel the current selection, like a right click
+		if(press(g->btnCancelOrFinish))
+			return;
+		pad.rmb = true;
+		postMouse(irr::EMIE_RMOUSE_PRESSED_DOWN);
+		pad.rmb = false;
+		postMouse(irr::EMIE_RMOUSE_LEFT_UP);
+		return;
+	}
+	if(g->is_building) {
+		for(auto* w : { static_cast<irr::gui::IGUIElement*>(g->wCategories), static_cast<irr::gui::IGUIElement*>(g->wLinkMarks) }) {
+			if(reallyVisible(w)) {
+				g->HideElement(w);
+				return;
+			}
+		}
+		press(g->btnLeaveGame); // Exit (the companion already asked about unsaved changes)
+		return;
+	}
+	// menus: each window's own Cancel / back
+	if(press(g->btnHostPrepCancel) || press(g->btnHostCancel) || press(g->btnJoinCancel) || press(g->btnJoinCancel2) ||
+	   press(g->btnReplayCancel) || press(g->btnSinglePlayCancel))
+		return;
+	if(reallyVisible(g->wMainMenu)) {
+		static uint64_t last = 0;
+		const uint64_t now = g->device->getTimer()->getRealTime();
+		if(now - last < 2000) {
+			press(g->btnModeExit);
+			return;
+		}
+		last = now;
+		callDualString("dualScreenNav", L"toast:Press Back again to exit");
+	}
+}
+
 bool isPadKey(int32_t keycode) {
 	switch(keycode) {
 		case AKEYCODE_DPAD_UP: case AKEYCODE_DPAD_DOWN: case AKEYCODE_DPAD_LEFT: case AKEYCODE_DPAD_RIGHT:
@@ -1108,6 +1187,13 @@ int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
 	const auto type = AInputEvent_getType(event);
 	const bool fromPad = (source & (AINPUT_SOURCE_GAMEPAD | AINPUT_SOURCE_JOYSTICK | AINPUT_SOURCE_DPAD)) != 0;
 	if(ygo::mainGame) {
+		if(type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(event) == AKEYCODE_BACK &&
+		   (source & AINPUT_SOURCE_MOUSE) != AINPUT_SOURCE_MOUSE) {
+			// act on release, once
+			if(AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP)
+				handleBack();
+			return 1;
+		}
 		if(type == AINPUT_EVENT_TYPE_KEY && fromPad && isPadKey(AKeyEvent_getKeyCode(event))) {
 			const auto action = AKeyEvent_getAction(event);
 			const auto key = AKeyEvent_getKeyCode(event);
