@@ -31,6 +31,7 @@
 #include "../CGUIImageButton/CGUIImageButton.h"
 #include "../client_card.h"
 #include "../client_field.h"
+#include "../materials.h"
 #include "../ocgapi_constants.h"
 #include "../data_manager.h"
 
@@ -835,6 +836,9 @@ bool fieldSelecting() {
 std::vector<ygo::ClientCard*> fieldChoices() {
 	auto& f = ygo::mainGame->dField;
 	std::vector<ygo::ClientCard*> ret;
+	const auto msg = ygo::mainGame->dInfo.curMsg;
+	if(msg == MSG_SELECT_PLACE || msg == MSG_SELECT_DISFIELD)
+		return ret; // zones, not cards (selectable_cards still holds the previous choice)
 	const auto& src = ygo::mainGame->dInfo.curMsg == MSG_SELECT_CHAIN ? f.activatable_cards : f.selectable_cards;
 	for(auto* c : src)
 		if(c && std::find(ret.begin(), ret.end(), c) == ret.end())
@@ -1679,6 +1683,8 @@ void sendSnapshot() {
 		else if(fieldSelecting()) {
 			// choices that live on the field: list them so they can be tapped down here
 			const auto cards = fieldChoices();
+			if(g->dInfo.curMsg == MSG_SELECT_PLACE || g->dInfo.curMsg == MSG_SELECT_DISFIELD)
+				out += epro::format(L"zones\t{}\t{}\n", f.selectable_field, f.selected_field);
 			if(cards.empty())
 				out += epro::format(L"prompt\t{}\n", cleanText(g->stHintMsg->getText()));
 			else
@@ -1874,6 +1880,33 @@ void appendSettings(std::wstring& out) {
 		}
 	};
 	walk(g->gSettings.window);
+}
+
+// Zone choice from the bottom screen: click the middle of that zone on the game screen,
+// so the game's own selection code (including the Extra Monster Zone rules) does the rest.
+void dualScreenPickZone(int bit) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel || bit < 0 || bit > 31 || !fieldSelecting())
+		return;
+	const int player = bit >= 16 ? 1 : 0;
+	const int b = bit % 16;
+	const bool mzone = b < 8;
+	int seq = mzone ? b : b - 8;
+	int side = player;
+	if(mzone && seq >= 5 && player == 1) { // the opponent's Extra Monster Zones are the shared ones
+		side = 0;
+		seq = 11 - seq;
+	}
+	if(mzone && seq > 6)
+		return;
+	const irr::video::S3DVertex* quad = mzone ? ygo::matManager.vFieldMzone[side][seq] : ygo::matManager.getSzone()[side][seq];
+	irr::core::vector3df mid{ 0, 0, 0 };
+	for(int i = 0; i < 4; i++)
+		mid += quad[i].Pos;
+	mid /= 4.0f;
+	const auto p = g->smgr->getSceneCollisionManager()->getScreenCoordinatesFrom3DPosition(mid, g->camera);
+	if(p.X >= 0 && p.Y >= 0)
+		clickScreen(p);
 }
 
 void dualScreenSetting(int index, int value) {
@@ -2253,6 +2286,11 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenTogglePanel(
 		JNIEnv* env, jclass thiz) {
 		porting::dualScreenQueue([]() { porting::dualScreenTogglePanel(); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPickZone(
+		JNIEnv* env, jclass thiz, jint bit) {
+		porting::dualScreenQueue([bit]() { porting::dualScreenPickZone(bit); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetting(

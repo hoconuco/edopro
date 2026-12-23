@@ -83,6 +83,7 @@ void dualScreenClickIndex(int index);
 void dualScreenOpenSearch();
 void dualScreenSelectCombo(int which, int index);
 void dualScreenSetting(int index, int value);
+void dualScreenPickZone(int bit);
 void dualScreenDeckCard(int op, int code);
 void dualScreenEditDeckName();
 void dualScreenPile(int which);
