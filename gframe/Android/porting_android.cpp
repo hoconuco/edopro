@@ -790,6 +790,7 @@ void dualScreenClearChat() {
  * copies. Taps come back as indices into the same list and are turned into the exact GUI
  * event the real button would have produced.
  */
+void checkBackgroundsAfterSkinChange(); // skin reloads, defined further down
 void appendSettings(std::wstring& out); // the gear menu, defined further down
 
 namespace {
@@ -1752,6 +1753,7 @@ void dualScreenFrame(uint32_t delta_ms) {
 	}
 	updateCursor(delta_ms);
 	updateParking();
+	checkBackgroundsAfterSkinChange();
 	dual_sent_ago += delta_ms;
 	dual_java_error_age += delta_ms;
 	if(dual_java_error_age > 20000)
@@ -2116,6 +2118,108 @@ namespace {
 // [0] = duel/deck/top-down backgrounds, [1] = main menu background
 irr::video::ITexture* dual_bg[2] = {};
 irr::video::ITexture* dual_bg_orig[4] = {};
+}
+
+// A skin change reloads the game's pictures and frees ours along the way. Notice it, forget the
+// freed textures (without freeing them again) and ask the companion to paint them once more.
+void checkBackgroundsAfterSkinChange() {
+	auto* g = ygo::mainGame;
+	if(!g || (!dual_bg[0] && !dual_bg[1]))
+		return;
+	auto& im = g->imageManager;
+	irr::video::ITexture* slots[4] = { im.tBackGround, im.tBackGround_menu, im.tBackGround_deck, im.tBackGround_duel_topdown };
+	bool lost = false;
+	for(auto*& ours : dual_bg) {
+		if(!ours)
+			continue;
+		if(std::find(std::begin(slots), std::end(slots), ours) == std::end(slots)) {
+			ours = nullptr; // removed by the skin reload
+			lost = true;
+		}
+	}
+	if(!lost)
+		return;
+	for(int i = 0; i < 4; i++)
+		dual_bg_orig[i] = slots[i];
+	callDualVoid("dualScreenRefreshBackground");
+}
+
+// ---- Starfield on the main menu: twinkling stars and the odd shooting star ----
+namespace {
+struct Star { float x, y, size, phase, speed; };
+std::vector<Star> stars;
+struct Meteor { float x, y, dx, dy, life, length; };
+Meteor meteor{ 0, 0, 0, 0, -1, 0 };
+float next_meteor = 3.0f, star_clock = 0.0f;
+uint32_t star_seed = 0x2545F491u;
+float rnd() { // tiny xorshift: no need for <random> here
+	star_seed ^= star_seed << 13; star_seed ^= star_seed >> 17; star_seed ^= star_seed << 5;
+	return (star_seed & 0xFFFFFF) / static_cast<float>(0x1000000);
+}
+}
+
+void dualScreenDrawStarfield(uint32_t delta_ms) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->driver || g->dInfo.isInLobby)
+		return;
+	const auto size = g->driver->getScreenSize();
+	const float w = static_cast<float>(size.Width), h = static_cast<float>(size.Height);
+	const float dt = std::min(delta_ms, 100u) / 1000.0f;
+	star_clock += dt;
+	if(stars.empty()) {
+		for(int i = 0; i < 140; i++) {
+			Star s{ rnd(), rnd(), 1.0f + rnd() * rnd() * 2.2f, rnd() * 6.283f, 0.6f + rnd() * 1.6f };
+			// keep the title readable: fewer stars over the middle
+			if(s.x > 0.25f && s.x < 0.75f && s.y > 0.25f && s.y < 0.62f && rnd() < 0.8f)
+				continue;
+			stars.push_back(s);
+		}
+	}
+	const float scale = h / 720.0f;
+	for(auto& s : stars) {
+		s.y += dt * 0.004f * s.speed; // a very slow drift downwards
+		if(s.y > 1.0f)
+			s.y -= 1.0f;
+		const float twinkle = 0.55f + 0.45f * std::sin(star_clock * s.speed * 1.7f + s.phase);
+		const auto a = static_cast<irr::u32>(40 + 150 * twinkle * std::min(1.0f, s.size / 2.0f));
+		const int px = static_cast<int>(s.x * w), py = static_cast<int>(s.y * h);
+		const int r = std::max(1, static_cast<int>(s.size * scale));
+		g->driver->draw2DRectangle(irr::video::SColor(a, 225, 232, 255), irr::core::recti(px, py, px + r, py + r));
+	}
+	// shooting star
+	next_meteor -= dt;
+	if(meteor.life < 0 && next_meteor <= 0) {
+		meteor = { 0.15f + rnd() * 0.7f, rnd() * 0.35f, 0.0f, 0.0f, 1.0f, 0.10f + rnd() * 0.08f };
+		const float angle = 0.35f + rnd() * 0.5f; // heading down, left or right
+		const float dir = rnd() < 0.5f ? -1.0f : 1.0f;
+		meteor.dx = std::cos(angle) * dir;
+		meteor.dy = std::sin(angle);
+		next_meteor = 5.0f + rnd() * 7.0f;
+	}
+	if(meteor.life >= 0) {
+		const float speed = 0.55f; // screen heights per second
+		meteor.x += meteor.dx * speed * dt * (h / w);
+		meteor.y += meteor.dy * speed * dt;
+		meteor.life -= dt * 1.3f;
+		const float fade = std::min(1.0f, meteor.life * 2.5f);
+		const irr::core::vector2df head(meteor.x * w, meteor.y * h);
+		const irr::core::vector2df tail_dir(-meteor.dx, -meteor.dy);
+		const int pieces = 14;
+		for(int i = 0; i < pieces; i++) {
+			const float t0 = static_cast<float>(i) / pieces, t1 = static_cast<float>(i + 1) / pieces;
+			const auto p0 = head + tail_dir * (meteor.length * h * t0);
+			const auto p1 = head + tail_dir * (meteor.length * h * t1);
+			const auto alpha = static_cast<irr::u32>(std::max(0.0f, 230.0f * (1.0f - t0) * fade));
+			const irr::video::SColor c(alpha, 255, 244, 214);
+			g->driver->draw2DLine(irr::core::position2di(static_cast<int>(p0.X), static_cast<int>(p0.Y)),
+								  irr::core::position2di(static_cast<int>(p1.X), static_cast<int>(p1.Y)), c);
+			if(i < 4) // a slightly thicker, brighter head
+				g->driver->draw2DLine(irr::core::position2di(static_cast<int>(p0.X), static_cast<int>(p0.Y) + 1),
+									  irr::core::position2di(static_cast<int>(p1.X), static_cast<int>(p1.Y) + 1), c);
+		}
+		if(meteor.life < 0 || meteor.x < -0.2f || meteor.x > 1.2f || meteor.y > 1.1f)
+			meteor.life = -1;
+	}
 }
 
 void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height, bool menu) {
