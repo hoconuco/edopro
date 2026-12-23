@@ -62,6 +62,36 @@ std::string JstringtoCA(JNIEnv* env, const jstring& jnistring) {
 	return ret;
 }
 
+// A Java exception left pending on the game thread (which never returns to Java) makes every
+// later call into Java silently do nothing, so the bottom screen would freeze on whatever it
+// showed last. Clear it right away and keep its text so the screen can show what went wrong.
+std::string dual_java_error;
+uint32_t dual_java_error_age = 0, dual_sent_ago = 0;
+bool dualCheckJava(JNIEnv* env) {
+	if(!env->ExceptionCheck())
+		return true;
+	jthrowable ex = env->ExceptionOccurred();
+	env->ExceptionClear();
+	dual_java_error = "Java error";
+	if(ex) {
+		jclass cls = env->GetObjectClass(ex);
+		jmethodID toString = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
+		if(toString) {
+			auto js = static_cast<jstring>(env->CallObjectMethod(ex, toString));
+			if(!env->ExceptionCheck() && js) {
+				const char* chars = env->GetStringUTFChars(js, nullptr);
+				dual_java_error = chars ? chars : "Java error";
+				env->ReleaseStringUTFChars(js, chars);
+				env->DeleteLocalRef(js);
+			}
+		}
+		env->ExceptionClear();
+		env->DeleteLocalRef(cls);
+		env->DeleteLocalRef(ex);
+	}
+	return false;
+}
+
 inline std::wstring JstringtoCW(JNIEnv* env, const jstring& jnistring) {
 	return BufferIO::DecodeUTF8(JstringtoCA(env, jnistring));
 }
@@ -361,6 +391,7 @@ void showInputDialog(epro::path_stringview current) {
 			jmethodID hint = jnienv->GetMethodID(nativeActivity, "dualScreenKeyboardHint", JPARAMS(JINT)JVOID);
 			if(hint)
 				jnienv->CallVoidMethod(app_global->activity->clazz, hint, static_cast<jint>(flags));
+				dualCheckJava(jnienv);
 			else
 				jnienv->ExceptionClear();
 		}
@@ -664,6 +695,7 @@ void callDualVoid(const char* method) {
 		return;
 	}
 	jni.env->CallVoidMethod(porting::app_global->activity->clazz, mid);
+	dualCheckJava(jni.env);
 }
 
 void callDualString(const char* method, epro::wstringview text) {
@@ -676,6 +708,7 @@ void callDualString(const char* method, epro::wstringview text) {
 	jstring jtext = NewJavaString(jni.env, BufferIO::EncodeUTF8(text));
 	jni.env->CallVoidMethod(porting::app_global->activity->clazz, mid, jtext);
 	jni.env->DeleteLocalRef(jtext);
+	dualCheckJava(jni.env);
 }
 
 }
@@ -712,6 +745,7 @@ void dualScreenShowCard(uint32_t code, epro::wstringview name, epro::wstringview
 	}
 	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jint>(code),
 							jname, jinfo, jdata, jsetname, jpasscode, jtext, jimage);
+	dualCheckJava(jni.env);
 	if(jimage)
 		jni.env->DeleteLocalRef(jimage);
 	jni.env->DeleteLocalRef(jtext);
@@ -1065,6 +1099,7 @@ void setControllerActive(bool active) {
 		return;
 	}
 	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jboolean>(active));
+	dualCheckJava(jni.env);
 }
 
 std::atomic_bool dual_nav{ false }; // controller is on the companion screen's buttons
@@ -1212,7 +1247,8 @@ bool askCompanionBack() {
 		jni.env->ExceptionClear();
 		return false;
 	}
-	return jni.env->CallBooleanMethod(app_global->activity->clazz, mid) != 0;
+	const bool handled = jni.env->CallBooleanMethod(app_global->activity->clazz, mid) != 0;
+	return dualCheckJava(jni.env) && handled;
 }
 
 void handleBack() {
@@ -1702,6 +1738,12 @@ void sendSnapshot() {
 	jstring jtext = NewJavaString(jni.env, utf8);
 	jni.env->CallVoidMethod(app_global->activity->clazz, mid, jtext);
 	jni.env->DeleteLocalRef(jtext);
+	if(!dualCheckJava(jni.env)) {
+		dual_last_snapshot.clear(); // not delivered: send it again next time
+		dual_java_error_age = 0;
+	} else {
+		dual_sent_ago = 0;
+	}
 }
 
 }
@@ -1715,6 +1757,10 @@ void dualScreenFrame(uint32_t delta_ms) {
 	}
 	updateCursor(delta_ms);
 	updateParking();
+	dual_sent_ago += delta_ms;
+	dual_java_error_age += delta_ms;
+	if(dual_java_error_age > 20000)
+		dual_java_error.clear();
 	static uint32_t since_snapshot = 1000, since_prefetch = 0;
 	since_snapshot += delta_ms;
 	since_prefetch += delta_ms;
@@ -1922,6 +1968,7 @@ void dualScreenRequestImage(int code) {
 		jni.env->SetByteArrayRegion(jimage, 0, static_cast<jsize>(image.size()), reinterpret_cast<const jbyte*>(image.data()));
 	}
 	jni.env->CallVoidMethod(app_global->activity->clazz, mid, static_cast<jint>(code), jimage);
+	dualCheckJava(jni.env);
 	if(jimage)
 		jni.env->DeleteLocalRef(jimage);
 }
@@ -1995,7 +2042,37 @@ void dualScreenOpenSearch() {
 	showInputDialog(BufferIO::EncodeUTF8(g->ebCardName->getText()));
 }
 
+// Small readout on the game screen while the game waits for a choice: drawn by the game itself,
+// so it still tells the story when the bottom screen shows nothing.
+void drawDiagnostics() {
+	auto* g = ygo::mainGame;
+	if(!dual_active || !g->dInfo.isInDuel)
+		return;
+	const auto msg = g->dInfo.curMsg;
+	const bool waiting = msg >= MSG_SELECT_BATTLECMD && msg <= MSG_SORT_CHAIN && msg != MSG_SELECT_IDLECMD &&
+		msg != MSG_SELECT_BATTLECMD;
+	if(!waiting && dual_java_error.empty())
+		return;
+	std::wstring text;
+	if(waiting) {
+		auto st = [](irr::gui::IGUIElement* e) { return !e->isVisible() ? L"off" : e->isTrulyVisible() ? L"on" : L"hidden"; };
+		text = epro::format(L"waiting {} | select {} display {} query {} options {} | cards {} | sent {} ms ago | fade {}",
+							static_cast<int>(msg), st(g->wCardSelect), st(g->wCardDisplay), st(g->wQuery), st(g->wOptions),
+							g->dField.selectable_cards.size(), dual_sent_ago, g->fadingList.size());
+	}
+	if(!dual_java_error.empty())
+		text += L"  ERR " + BufferIO::DecodeUTF8(dual_java_error);
+	auto* font = g->env->getSkin()->getFont();
+	if(!font)
+		return;
+	const irr::core::recti box(4, 4, g->window_size.Width - 4, 4 + g->window_size.Height / 22);
+	g->driver->draw2DRectangle(irr::video::SColor(170, 0, 0, 0), box);
+	font->draw(text.data(), box, irr::video::SColor(255, 255, 230, 120), false, true);
+}
+
 void dualScreenDrawOverlay() {
+	if(ygo::mainGame)
+		drawDiagnostics();
 	if(!dual_controller || !ygo::mainGame || pad.cx < 0 || pad.hidden)
 		return;
 	auto* driver = ygo::mainGame->driver;
