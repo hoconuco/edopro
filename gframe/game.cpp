@@ -3848,9 +3848,9 @@ void Game::OnResize() {
 	roomListTable->setSelected(prev);
 }
 irr::core::recti Game::Resize(irr::s32 x, irr::s32 y, irr::s32 x2, irr::s32 y2) const {
-	x = x * window_scale.X;
+	x = (x + spec_shift_x) * window_scale.X;
 	y = y * window_scale.Y;
-	x2 = x2 * window_scale.X;
+	x2 = (x2 + spec_shift_x) * window_scale.X;
 	y2 = y2 * window_scale.Y;
 	return Scale(x, y, x2, y2);
 }
@@ -3901,7 +3901,7 @@ irr::core::recti Game::ResizeWin(irr::s32 x, irr::s32 y, irr::s32 x2, irr::s32 y
 		y2 = y + sy;
 		return Scale(x, y, x2, y2);
 	}
-	x = (x + sx / 2) * window_scale.X - sx / 2;
+	x = (x + spec_shift_x + sx / 2) * window_scale.X - sx / 2;
 	y = (y + sy / 2) * window_scale.Y - sy / 2;
 	x2 = sx + x;
 	y2 = sy + y;

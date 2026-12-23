@@ -691,6 +691,8 @@ public:
 	// left edge (in 1024x640 units) of the clickable field; the info panel sits left of it
 	int field_left_limit{ 300 };
 	bool wide_field{ false };
+	// while drawing the duel effects (phase names, activated cards): move them over the wide field
+	irr::s32 spec_shift_x{ 0 };
 	uint32_t forbiddentypes;
 	uint16_t extra_rules;
 	uint64_t duel_param;

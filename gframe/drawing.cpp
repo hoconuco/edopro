@@ -874,6 +874,13 @@ void Game::DrawGUI() {
 	env->drawAll();
 }
 void Game::DrawSpec() {
+	// The effects are laid out for the field to the right of the side panel; with the wide field
+	// the field sits in the middle of the screen, so draw them there.
+	struct ShiftGuard {
+		Game* g;
+		ShiftGuard(Game* game) : g(game) { g->spec_shift_x = g->wide_field ? -150 : 0; }
+		~ShiftGuard() { g->spec_shift_x = 0; }
+	} shift_guard{ this };
 	const auto drawrect2 = ResizeWin(574, 150, 574 + CARD_IMG_WIDTH, 150 + CARD_IMG_HEIGHT);
 	if(showcard) {
 		switch(showcard) {
