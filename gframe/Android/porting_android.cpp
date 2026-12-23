@@ -389,10 +389,10 @@ void showInputDialog(epro::path_stringview current) {
 			if(id == ygo::EDITBOX_NUMERIC || id == ygo::EDITBOX_PORT_BOX)
 				flags |= 2;
 			jmethodID hint = jnienv->GetMethodID(nativeActivity, "dualScreenKeyboardHint", JPARAMS(JINT)JVOID);
-			if(hint)
+			if(hint) {
 				jnienv->CallVoidMethod(app_global->activity->clazz, hint, static_cast<jint>(flags));
 				dualCheckJava(jnienv);
-			else
+			} else
 				jnienv->ExceptionClear();
 		}
 	}
