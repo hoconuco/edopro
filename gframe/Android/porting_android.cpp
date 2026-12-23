@@ -2,6 +2,10 @@
 #error This file may only be compiled for android!
 #endif
 
+#include <IGUICheckBox.h>
+#include <IGUIScrollBar.h>
+#include <IGUIComboBox.h>
+#include <IGUIStaticText.h>
 #include "porting_android.h"
 
 #include <android_native_app_glue.h>
@@ -785,6 +789,8 @@ void dualScreenClearChat() {
  * copies. Taps come back as indices into the same list and are turned into the exact GUI
  * event the real button would have produced.
  */
+void appendSettings(std::wstring& out); // the gear menu, defined further down
+
 namespace {
 
 enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK, DG_MENU };
@@ -1588,6 +1594,8 @@ void sendSnapshot() {
 	const wchar_t* mode = g->dInfo.isInDuel ? L"duel" : (g->is_building ? (g->is_siding ? L"side" : L"deck") : L"menu");
 	out += epro::format(L"mode\t{}\n", mode);
 	out += epro::format(L"panel\t{}\n", dual_panel ? 1 : 0);
+	if(!g->dInfo.isInDuel && !g->is_building)
+		appendSettings(out);
 	if(g->dInfo.isInDuel) {
 		auto name = [](const std::vector<std::wstring>& names, int idx) -> std::wstring {
 			return (idx >= 0 && idx < static_cast<int>(names.size())) ? cleanText(names[idx].data()) : L"";
@@ -1791,6 +1799,118 @@ void dualScreenClickIndex(int index) {
 	if(index < 0 || index >= static_cast<int>(controls.size()))
 		return;
 	clickElement(controls[index].element);
+}
+
+// ---- Settings (the gear menu) mirrored on the bottom screen ----
+std::vector<irr::gui::IGUIElement*> dual_settings;
+
+void appendSettings(std::wstring& out) {
+	auto* g = ygo::mainGame;
+	dual_settings.clear();
+	if(!g->gSettings.window)
+		return;
+	std::wstring group;
+	std::wstring lastLabel;
+	std::function<void(irr::gui::IGUIElement*)> walk = [&](irr::gui::IGUIElement* e) {
+		const auto& children = e->getChildren();
+		for(auto it = children.begin(); it != children.end(); ++it) {
+			auto* c = *it;
+			if(c->isSubElement())
+				continue;
+			const auto type = c->getType();
+			if(type == irr::gui::EGUIET_TAB) { // every page of the window, shown or not
+				group = cleanText(c->getText());
+				lastLabel.clear();
+				walk(c);
+				continue;
+			}
+			if(!c->isVisible())
+				continue;
+			const int idx = static_cast<int>(dual_settings.size());
+			switch(type) {
+				case irr::gui::EGUIET_STATIC_TEXT:
+					lastLabel = cleanText(c->getText());
+					break;
+				case irr::gui::EGUIET_CHECK_BOX:
+					dual_settings.push_back(c);
+					out += epro::format(L"setting\t{}\tcheck\t{}\t{}\t{}\n", idx, group, cleanText(c->getText()),
+										static_cast<irr::gui::IGUICheckBox*>(c)->isChecked() ? 1 : 0);
+					lastLabel.clear();
+					break;
+				case irr::gui::EGUIET_COMBO_BOX: {
+					auto* cb = static_cast<irr::gui::IGUIComboBox*>(c);
+					std::wstring items;
+					for(irr::u32 i = 0; i < cb->getItemCount(); i++) {
+						if(i)
+							items += L'\x1f';
+						items += cleanText(cb->getItem(i));
+					}
+					dual_settings.push_back(c);
+					out += epro::format(L"setting\t{}\tcombo\t{}\t{}\t{}\t{}\n", idx, group,
+										lastLabel.empty() ? L"Option" : lastLabel, cb->getSelected(), items);
+					lastLabel.clear();
+					break;
+				}
+				case irr::gui::EGUIET_SCROLL_BAR: {
+					auto* sb = static_cast<irr::gui::IGUIScrollBar*>(c);
+					dual_settings.push_back(c);
+					out += epro::format(L"setting\t{}\tslider\t{}\t{}\t{}\t{},{}\n", idx, group,
+										lastLabel.empty() ? L"Level" : lastLabel, sb->getPos(), sb->getMin(), sb->getMax());
+					lastLabel.clear();
+					break;
+				}
+				case irr::gui::EGUIET_BUTTON: {
+					const auto text = cleanText(c->getText());
+					if(!text.empty()) {
+						dual_settings.push_back(c);
+						out += epro::format(L"setting\t{}\tbutton\t{}\t{}\t0\n", idx, group, text);
+					}
+					break;
+				}
+				default:
+					walk(c); // panels and other containers
+					break;
+			}
+		}
+	};
+	walk(g->gSettings.window);
+}
+
+void dualScreenSetting(int index, int value) {
+	auto* g = ygo::mainGame;
+	if(!g || index < 0 || index >= static_cast<int>(dual_settings.size()))
+		return;
+	auto* e = dual_settings[index];
+	irr::SEvent ev{};
+	ev.EventType = irr::EET_GUI_EVENT;
+	ev.GUIEvent.Caller = e;
+	ev.GUIEvent.Element = nullptr;
+	switch(e->getType()) {
+		case irr::gui::EGUIET_CHECK_BOX:
+			static_cast<irr::gui::IGUICheckBox*>(e)->setChecked(value != 0);
+			ev.GUIEvent.EventType = irr::gui::EGET_CHECKBOX_CHANGED;
+			break;
+		case irr::gui::EGUIET_COMBO_BOX: {
+			auto* cb = static_cast<irr::gui::IGUIComboBox*>(e);
+			if(value < 0 || value >= static_cast<int>(cb->getItemCount()))
+				return;
+			cb->setSelected(value);
+			ev.GUIEvent.EventType = irr::gui::EGET_COMBO_BOX_CHANGED;
+			break;
+		}
+		case irr::gui::EGUIET_SCROLL_BAR:
+			static_cast<irr::gui::IGUIScrollBar*>(e)->setPos(value);
+			ev.GUIEvent.EventType = irr::gui::EGET_SCROLL_BAR_CHANGED;
+			break;
+		case irr::gui::EGUIET_BUTTON:
+			ev.GUIEvent.EventType = irr::gui::EGET_BUTTON_CLICKED;
+			break;
+		default:
+			return;
+	}
+	if(e->getParent())
+		e->getParent()->OnEvent(ev);
+	dual_last_snapshot.clear(); // show the new values right away
 }
 
 void dualScreenSelectCombo(int which, int index) {
@@ -2133,6 +2253,11 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenTogglePanel(
 		JNIEnv* env, jclass thiz) {
 		porting::dualScreenQueue([]() { porting::dualScreenTogglePanel(); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetting(
+		JNIEnv* env, jclass thiz, jint index, jint value) {
+		porting::dualScreenQueue([index, value]() { porting::dualScreenSetting(index, value); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenCombo(
