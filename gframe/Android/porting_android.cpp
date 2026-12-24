@@ -902,6 +902,8 @@ std::vector<DualControl> collectControls() {
 	add(g->btnShuffle, DG_DUEL);
 	// Prompts
 	add(g->btnYes, DG_PROMPT, DR_PRIMARY);
+	add(g->btnFileSaveYes, DG_PROMPT, DR_PRIMARY);
+	add(g->btnFileSaveNo, DG_PROMPT);
 	add(g->btnNo, DG_PROMPT, DR_SECONDARY);
 	add(g->btnMsgOK, DG_PROMPT, DR_PRIMARY);
 	add(g->btnFirst, DG_PROMPT, DR_PRIMARY);
@@ -1051,6 +1053,8 @@ struct PadState {
 	bool moving = false;
 	bool hidden = false;   // cursor put away after a while or while the companion has the controller
 	uint32_t idle_ms = 0;
+	bool grabbed = false;  // sitting on a card: drawn as a grab ring
+	float grab_anim = 0;   // 0..1, the ring closing in
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -1280,7 +1284,7 @@ void handleBack() {
 		return false;
 	};
 	// questions first: "No" / "OK"
-	if(press(g->btnNo) || press(g->btnMsgOK) || press(g->btnDisplayOK))
+	if(press(g->btnNo) || press(g->btnMsgOK) || press(g->btnDisplayOK) || press(g->btnFileSaveNo))
 		return;
 	if(reallyVisible(g->gSettings.window)) {
 		g->HideElement(g->gSettings.window);
@@ -1403,17 +1407,17 @@ int32_t gamepadInputHook(android_app* app, AInputEvent* event) {
 }
 
 // When the stick is let go near a card, the cursor settles on it: fewer tiny corrections.
-void snapCursorToCard() {
+// The middle of the card nearest to (x, y) within radius, or (-1, -1).
+irr::core::position2di nearestCardPoint(float x, float y, float radius) {
 	auto* g = ygo::mainGame;
+	irr::core::position2di target(-1, -1);
 	if(!g || !g->dInfo.isInDuel || !g->camera)
-		return;
+		return target;
 	auto& f = g->dField;
 	auto* coll = g->smgr->getSceneCollisionManager();
-	const float radius = g->window_size.Height / 9.f;
 	float best = radius * radius;
-	irr::core::position2di target(-1, -1);
 	auto consider = [&](irr::core::position2di p) {
-		const float dx = p.X - pad.cx, dy = p.Y - pad.cy;
+		const float dx = p.X - x, dy = p.Y - y;
 		const float d = dx * dx + dy * dy;
 		if(d < best) {
 			best = d;
@@ -1436,11 +1440,43 @@ void snapCursorToCard() {
 			if(!pile->empty())
 				field_card(pile->back());
 	}
+	return target;
+}
+
+// Stick let go: jump onto the nearest card (generous reach)
+void snapCursorToCard() {
+	auto* g = ygo::mainGame;
+	if(!g)
+		return;
+	const auto target = nearestCardPoint(pad.cx, pad.cy, g->window_size.Height / 6.f);
 	if(target.X < 0)
 		return;
+	if(!pad.grabbed)
+		pad.grab_anim = 0;
+	pad.grabbed = true;
 	pad.cx = static_cast<float>(target.X);
 	pad.cy = static_cast<float>(target.Y);
 	postMouse(irr::EMIE_MOUSE_MOVED);
+}
+
+// While moving: cards pull the cursor in and hold it a little, like a magnet
+void magnetCursor(float tilt, uint32_t delta_ms) {
+	auto* g = ygo::mainGame;
+	const float h = static_cast<float>(g->window_size.Height);
+	const auto target = nearestCardPoint(pad.cx, pad.cy, h / 11.f);
+	if(target.X < 0) {
+		pad.grabbed = false;
+		return;
+	}
+	// a hard push (full tilt) breaks free; gentle moves get pulled to the card's middle
+	const float pull = std::max(0.f, 1.f - tilt) * 0.018f * delta_ms;
+	pad.cx += (target.X - pad.cx) * std::min(1.f, pull);
+	pad.cy += (target.Y - pad.cy) * std::min(1.f, pull);
+	const float dx = target.X - pad.cx, dy = target.Y - pad.cy;
+	const bool close = dx * dx + dy * dy < (h / 40.f) * (h / 40.f);
+	if(close && !pad.grabbed)
+		pad.grab_anim = 0;
+	pad.grabbed = close;
 }
 
 // Fetch pictures before they're needed: everything visible in a duel, the deck and the
@@ -1491,9 +1527,14 @@ void updateCursor(uint32_t delta_ms) {
 	const auto& size = ygo::mainGame->window_size;
 	if(mx != 0.f || my != 0.f) {
 		showCursor();
-		const float speed = size.Width * 1.1f / 1000.f; // full screen width in ~0.9s
+		const float tilt = std::min(1.f, std::sqrt(mx * mx + my * my));
+		// over a card the cursor slows down (friction) unless the stick is pushed hard
+		const float friction = pad.grabbed && tilt < 0.8f ? 0.45f : 1.f;
+		const float speed = size.Width * 1.1f / 1000.f * friction; // full screen width in ~0.9s
 		pad.cx = std::min(std::max(pad.cx + mx * speed * delta_ms, 0.f), size.Width - 1.f);
 		pad.cy = std::min(std::max(pad.cy + my * speed * delta_ms, 0.f), size.Height - 1.f);
+		if(ygo::mainGame->dInfo.isInDuel)
+			magnetCursor(tilt, delta_ms);
 		postMouse(irr::EMIE_MOUSE_MOVED);
 		pad.moving = true;
 	} else if(pad.moving) {
@@ -1605,9 +1646,9 @@ void sendSnapshot() {
 		auto name = [](const std::vector<std::wstring>& names, int idx) -> std::wstring {
 			return (idx >= 0 && idx < static_cast<int>(names.size())) ? cleanText(names[idx].data()) : L"";
 		};
-		out += epro::format(L"status\t{}\t{}\t{}\t{}\t{}\n", g->dInfo.lp[0], g->dInfo.lp[1], g->dInfo.turn,
+		out += epro::format(L"status\t{}\t{}\t{}\t{}\t{}\t{}\n", g->dInfo.lp[0], g->dInfo.lp[1], g->dInfo.turn,
 							name(g->dInfo.selfnames, g->dInfo.current_player[0]),
-							name(g->dInfo.opponames, g->dInfo.current_player[1]));
+							name(g->dInfo.opponames, g->dInfo.current_player[1]), g->dInfo.turn_player);
 	}
 	// Whatever question the game is asking right now
 	auto prompt = [&](irr::gui::IGUIElement* window, irr::gui::IGUIElement* body) {
@@ -1621,6 +1662,7 @@ void sendSnapshot() {
 		out += epro::format(L"prompt\t{}\n", text);
 	};
 	prompt(g->wQuery, g->stQMessage);
+	prompt(g->wFileSave, g->stFileSaveHint); // "Save replay?" after a duel
 	prompt(g->wOptions, g->stOptions);
 	prompt(g->wMessage, g->stMessage);
 	prompt(g->wFTSelect, nullptr);
@@ -2322,6 +2364,22 @@ void dualScreenDrawOverlay() {
 	auto* driver = ygo::mainGame->driver;
 	const irr::core::position2di c(static_cast<irr::s32>(pad.cx), static_cast<irr::s32>(pad.cy));
 	const irr::s32 r = std::max<irr::s32>(8, static_cast<irr::s32>(ygo::mainGame->window_size.Height / 70));
+	if(pad.grabbed && ygo::mainGame->dInfo.isInDuel) {
+		// grabbed a card: four gold corner brackets close in around the cursor
+		pad.grab_anim = std::min(1.f, pad.grab_anim + 0.12f);
+		const float e = 1.f - (1.f - pad.grab_anim) * (1.f - pad.grab_anim);
+		const irr::s32 R = static_cast<irr::s32>(r * (3.2f - 1.2f * e));
+		const irr::s32 L = std::max<irr::s32>(4, R / 2);
+		const irr::video::SColor gold(static_cast<irr::u32>(120 + 135 * e), 255, 205, 80);
+		for(int sx : { -1, 1 })
+			for(int sy : { -1, 1 }) {
+				const irr::core::position2di corner(c.X + sx * R, c.Y + sy * R);
+				for(int t = 0; t < 2; t++) { // two pixels thick
+					driver->draw2DLine({ corner.X, corner.Y + t * sy * -1 }, { corner.X - sx * L, corner.Y + t * sy * -1 }, gold);
+					driver->draw2DLine({ corner.X + t * sx * -1, corner.Y }, { corner.X + t * sx * -1, corner.Y - sy * L }, gold);
+				}
+			}
+	}
 	const irr::video::SColor outline(220, 20, 10, 40), ring(255, 200, 160, 255), dot(255, 255, 255, 255);
 	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 2), outline, 24);
 	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 1), ring, 24);

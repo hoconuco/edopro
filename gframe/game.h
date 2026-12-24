@@ -86,6 +86,7 @@ struct DuelInfo {
 	int duel_field;
 	uint64_t duel_params;
 	int turn;
+	int turn_player{ 0 }; // whose turn it is, as seen from this side (0 = you)
 	uint8_t curMsg;
 	int team1;
 	int team2;
