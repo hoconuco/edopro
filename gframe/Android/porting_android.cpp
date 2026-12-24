@@ -932,7 +932,7 @@ std::vector<DualControl> collectControls() {
 	add(g->btnOptionOK, DG_PROMPT, DR_PRIMARY);
 	add(g->btnPSAU, DG_PROMPT, DR_PRIMARY, L"Attack");
 	add(g->btnPSAD, DG_PROMPT, DR_NONE, L"Face-down ATK");
-	add(g->btnPSDU, DG_PROMPT, DR_NONE, L"Defense");
+	add(g->btnPSDU, DG_PROMPT, DR_SECONDARY, L"Defense");
 	add(g->btnPSDD, DG_PROMPT, DR_NONE, L"Set");
 	add(g->btnHand[0], DG_PROMPT, DR_NONE, L"\u270C Scissors");
 	add(g->btnHand[1], DG_PROMPT, DR_NONE, L"\u270A Rock");
@@ -1049,12 +1049,15 @@ bool clickRole(DualRole role) {
 			return true;
 		}
 	}
-	// Nothing to confirm: pick the first card action (e.g. Normal Summon, Activate)
-	if(role == DR_PRIMARY) {
+	// Nothing to answer: the first card action on Confirm (Summon, Activate), the second on X (Set)
+	if(role == DR_PRIMARY || role == DR_SECONDARY) {
+		int nth = role == DR_PRIMARY ? 0 : 1;
 		for(const auto& c : controls) {
 			if(c.group == DG_ACTION && reallyVisible(c.element) && c.element->isEnabled()) {
-				clickElement(c.element);
-				return true;
+				if(nth-- == 0) {
+					clickElement(c.element);
+					return true;
+				}
 			}
 		}
 	}
@@ -1286,6 +1289,14 @@ void handlePadButton(int32_t keycode, bool down) {
 				// (never leaving the deck editor or quitting; in duels and the editor it stays a right click)
 				if(down && ygo::mainGame && (questionOpen() || (!ygo::mainGame->dInfo.isInDuel && !ygo::mainGame->is_building))) {
 					pad.swallow_b = true;
+					auto* g = ygo::mainGame;
+					if(reallyVisible(g->wPosSelect)) { // position choice: B is Defense
+						for(auto* b : { g->btnPSDU, g->btnPSDD })
+							if(reallyVisible(b) && b->isEnabled()) {
+								clickElement(b);
+								return;
+							}
+					}
 					handleBack(true);
 					return;
 				}
