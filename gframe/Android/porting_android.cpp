@@ -1753,6 +1753,15 @@ void sendSnapshot() {
 			items(L"deckitem", g->cbDBDecks);
 			items(L"lfitem", g->cbDBLFList);
 			items(L"typeitem", g->cbCardType);
+			// the finer filters the game offers for the chosen category
+			if(g->cbCardType2->isEnabled())
+				items(L"subitem", g->cbCardType2);
+			if(g->cbRace->isEnabled())
+				items(L"raceitem", g->cbRace);
+			if(g->cbAttribute->isEnabled())
+				items(L"attritem", g->cbAttribute);
+			if(g->ebStar->isEnabled())
+				out += epro::format(L"starval\t{}\n", cleanText(g->ebStar->getText()));
 		}
 		if(g->showingcard && !g->is_siding) {
 			const auto st = db.CompanionState(g->showingcard);
@@ -2049,7 +2058,13 @@ void dualScreenSelectCombo(int which, int index) {
 	auto* g = ygo::mainGame;
 	if(!g || !g->is_building || g->is_siding)
 		return;
-	irr::gui::IGUIComboBox* cb = which == 0 ? g->cbDBDecks : which == 1 ? g->cbDBLFList : g->cbCardType;
+	if(which == 6) { // level / rank: 0 clears it
+		g->ebStar->setText(index > 0 ? epro::to_wstring(index).data() : L"");
+		g->deckBuilder.StartFilter();
+		return;
+	}
+	irr::gui::IGUIComboBox* cb = which == 0 ? g->cbDBDecks : which == 1 ? g->cbDBLFList : which == 2 ? g->cbCardType
+		: which == 3 ? g->cbCardType2 : which == 4 ? g->cbRace : g->cbAttribute;
 	if(index < 0 || index >= static_cast<int>(cb->getItemCount()))
 		return;
 	cb->setSelected(index);
@@ -2059,7 +2074,7 @@ void dualScreenSelectCombo(int which, int index) {
 	ev.GUIEvent.Element = nullptr;
 	ev.GUIEvent.EventType = irr::gui::EGET_COMBO_BOX_CHANGED;
 	cb->getParent()->OnEvent(ev);
-	if(which == 2)
+	if(which >= 2)
 		g->deckBuilder.StartFilter();
 }
 
