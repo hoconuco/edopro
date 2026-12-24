@@ -808,7 +808,7 @@ struct DualControl {
 
 std::atomic_bool dual_active{ false };       // companion screen is showing
 std::atomic_bool dual_controller{ false };   // last input came from the built-in controller
-std::atomic_bool dual_nintendo{ true };      // face buttons labelled Nintendo style (A right, B bottom)
+std::atomic_bool dual_nintendo{ false };     // face buttons labelled Nintendo style (A right, B bottom); Xbox by default
 std::atomic_bool dual_panel{ false };        // user asked to see the game's side panel again
 std::string dual_last_snapshot;
 
@@ -1023,23 +1023,54 @@ void clickElement(irr::gui::IGUIElement* e) {
 		ygo::mainGame->device->postEventFromUser(ev);
 }
 
-void clickRole(DualRole role) {
+void handleBack(); // the Back button, further down (B uses it to answer no)
+bool clickRole(DualRole role) {
 	const auto controls = collectControls();
 	for(const auto& c : controls) {
 		if(c.role == role && reallyVisible(c.element) && c.element->isEnabled() && roleApplies(c, controls)) {
 			clickElement(c.element);
-			return;
+			return true;
 		}
 	}
-	// Nothing to confirm: Y picks the first card action (e.g. Normal Summon)
+	// Nothing to confirm: pick the first card action (e.g. Normal Summon, Activate)
 	if(role == DR_PRIMARY) {
 		for(const auto& c : controls) {
 			if(c.group == DG_ACTION && reallyVisible(c.element) && c.element->isEnabled()) {
 				clickElement(c.element);
-				return;
+				return true;
 			}
 		}
 	}
+	return false;
+}
+
+// Is the game asking something right now (a window, card actions, a cancellable choice)?
+bool questionOpen() {
+	auto* g = ygo::mainGame;
+	for(auto* e : { static_cast<irr::gui::IGUIElement*>(g->wQuery), static_cast<irr::gui::IGUIElement*>(g->wOptions),
+				   static_cast<irr::gui::IGUIElement*>(g->wPosSelect), static_cast<irr::gui::IGUIElement*>(g->wCardSelect),
+				   static_cast<irr::gui::IGUIElement*>(g->wCardDisplay), static_cast<irr::gui::IGUIElement*>(g->wMessage),
+				   static_cast<irr::gui::IGUIElement*>(g->wFileSave), static_cast<irr::gui::IGUIElement*>(g->wANNumber),
+				   static_cast<irr::gui::IGUIElement*>(g->wANCard), static_cast<irr::gui::IGUIElement*>(g->wFTSelect),
+				   static_cast<irr::gui::IGUIElement*>(g->btnCancelOrFinish) })
+		if(reallyVisible(e))
+			return true;
+	return g->wCmdMenu->isVisible();
+}
+
+// A: say yes. Yes / OK / Confirm, the first card action, or Attack Position.
+bool confirmQuestion() {
+	auto* g = ygo::mainGame;
+	if(!g || !questionOpen())
+		return false;
+	if(reallyVisible(g->wPosSelect)) {
+		for(auto* b : { g->btnPSAU, g->btnPSAD, g->btnPSDU, g->btnPSDD })
+			if(reallyVisible(b) && b->isEnabled()) {
+				clickElement(b);
+				return true;
+			}
+	}
+	return clickRole(DR_PRIMARY);
 }
 
 /* ---- built-in controller: a cursor on the game screen ---- */
@@ -1053,6 +1084,7 @@ struct PadState {
 	bool moving = false;
 	bool hidden = false;   // cursor put away after a while or while the companion has the controller
 	uint32_t idle_ms = 0;
+	bool swallow_a = false, swallow_b = false; // a press used for yes/no: drop its release too
 	bool grabbed = false;  // sitting on a card: drawn as a grab ring
 	float grab_anim = 0;   // 0..1, the ring closing in
 } pad;
@@ -1186,10 +1218,29 @@ void handlePadButton(int32_t keycode, bool down) {
 					if(down) callDualString("dualScreenNav", L"press");
 					return;
 				}
+				// A answers yes when something is asked (confirm, summon, activate, OK)
+				if(down && confirmQuestion()) {
+					pad.swallow_a = true;
+					return;
+				}
+				if(!down && pad.swallow_a) {
+					pad.swallow_a = false;
+					return;
+				}
 				break;
 			case AKEYCODE_BUTTON_B:
 				if(dual_nav) {
 					if(down) setNavActive(false); // back to the field
+					return;
+				}
+				// B answers no / cancels when something is asked
+				if(down && ygo::mainGame && questionOpen()) {
+					pad.swallow_b = true;
+					handleBack();
+					return;
+				}
+				if(!down && pad.swallow_b) {
+					pad.swallow_b = false;
 					return;
 				}
 				break;
