@@ -903,17 +903,17 @@ std::vector<DualControl> collectControls() {
 	// Prompts
 	add(g->btnYes, DG_PROMPT, DR_PRIMARY);
 	add(g->btnFileSaveYes, DG_PROMPT, DR_PRIMARY);
-	add(g->btnFileSaveNo, DG_PROMPT);
+	add(g->btnFileSaveNo, DG_PROMPT, DR_SECONDARY);
 	add(g->btnNo, DG_PROMPT, DR_SECONDARY);
 	add(g->btnMsgOK, DG_PROMPT, DR_PRIMARY);
 	add(g->btnFirst, DG_PROMPT, DR_PRIMARY);
-	add(g->btnSecond, DG_PROMPT, DR_SECONDARY);
+	add(g->btnSecond, DG_PROMPT);
 	for(auto* b : g->btnOption)
 		add(b, DG_PROMPT);
 	add(g->btnOptionp, DG_PROMPT, DR_NONE, L"\u25C0");
 	add(g->btnOptionn, DG_PROMPT, DR_NONE, L"\u25B6");
 	add(g->btnOptionOK, DG_PROMPT, DR_PRIMARY);
-	add(g->btnPSAU, DG_PROMPT, DR_NONE, L"Attack");
+	add(g->btnPSAU, DG_PROMPT, DR_PRIMARY, L"Attack");
 	add(g->btnPSAD, DG_PROMPT, DR_NONE, L"Face-down ATK");
 	add(g->btnPSDU, DG_PROMPT, DR_NONE, L"Defense");
 	add(g->btnPSDD, DG_PROMPT, DR_NONE, L"Set");
@@ -1023,7 +1023,7 @@ void clickElement(irr::gui::IGUIElement* e) {
 		ygo::mainGame->device->postEventFromUser(ev);
 }
 
-void handleBack(); // the Back button, further down (B uses it to answer no)
+void handleBack(bool soft = false); // the Back button, further down; soft: B, never exits a screen or the app
 bool clickRole(DualRole role) {
 	const auto controls = collectControls();
 	for(const auto& c : controls) {
@@ -1233,10 +1233,11 @@ void handlePadButton(int32_t keycode, bool down) {
 					if(down) setNavActive(false); // back to the field
 					return;
 				}
-				// B answers no / cancels when something is asked
-				if(down && ygo::mainGame && questionOpen()) {
+				// B answers no / cancels when something is asked, and steps back in the menus
+				// (never leaving the deck editor or quitting; in duels and the editor it stays a right click)
+				if(down && ygo::mainGame && (questionOpen() || (!ygo::mainGame->dInfo.isInDuel && !ygo::mainGame->is_building))) {
 					pad.swallow_b = true;
-					handleBack();
+					handleBack(true);
 					return;
 				}
 				if(!down && pad.swallow_b) {
@@ -1317,7 +1318,7 @@ bool askCompanionBack() {
 	return dualCheckJava(jni.env) && handled;
 }
 
-void handleBack() {
+void handleBack(bool soft) {
 	auto* g = ygo::mainGame;
 	if(!g)
 		return;
@@ -1362,14 +1363,15 @@ void handleBack() {
 				return;
 			}
 		}
-		press(g->btnLeaveGame); // Exit (the companion already asked about unsaved changes)
+		if(!soft)
+			press(g->btnLeaveGame); // Exit (the companion already asked about unsaved changes)
 		return;
 	}
 	// menus: each window's own Cancel / back
 	if(press(g->btnHostPrepCancel) || press(g->btnHostCancel) || press(g->btnJoinCancel) || press(g->btnJoinCancel2) ||
 	   press(g->btnReplayCancel) || press(g->btnSinglePlayCancel))
 		return;
-	if(reallyVisible(g->wMainMenu)) {
+	if(reallyVisible(g->wMainMenu) && !soft) {
 		static uint64_t last = 0;
 		const uint64_t now = g->device->getTimer()->getRealTime();
 		if(now - last < 2000) {
@@ -2234,6 +2236,12 @@ irr::video::ITexture* dual_bg_orig[4] = {};
 
 // A skin change reloads the game's pictures and frees ours along the way. Notice it, forget the
 // freed textures (without freeing them again) and ask the companion to paint them once more.
+irr::video::SColor dual_accent(255, 200, 160, 255); // cursor colour: the companion theme's accent
+
+void dualScreenSetAccent(uint32_t argb) {
+	dual_accent = irr::video::SColor(255, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+}
+
 void checkBackgroundsAfterSkinChange() {
 	auto* g = ygo::mainGame;
 	if(!g || (!dual_bg[0] && !dual_bg[1]))
@@ -2256,17 +2264,118 @@ void checkBackgroundsAfterSkinChange() {
 	callDualVoid("dualScreenRefreshBackground");
 }
 
-// ---- Starfield on the main menu: twinkling stars and the odd shooting star ----
+// ---- Night sky: twinkling stars and the odd shooting star (main menu), plus a faint galaxy (duels) ----
 namespace {
-struct Star { float x, y, size, phase, speed; };
-std::vector<Star> stars;
-struct Meteor { float x, y, dx, dy, life, length; };
-Meteor meteor{ 0, 0, 0, 0, -1, 0 };
-float next_meteor = 3.0f, star_clock = 0.0f;
 uint32_t star_seed = 0x2545F491u;
 float rnd() { // tiny xorshift: no need for <random> here
 	star_seed ^= star_seed << 13; star_seed ^= star_seed >> 17; star_seed ^= star_seed << 5;
 	return (star_seed & 0xFFFFFF) / static_cast<float>(0x1000000);
+}
+struct Sky {
+	struct Star { float x, y, size, phase, speed; };
+	struct Meteor { float x, y, dx, dy, life, length; };
+	int count; float brightness, meteor_min, meteor_span; bool spare_title;
+	std::vector<Star> stars;
+	Meteor meteor{ 0, 0, 0, 0, -1, 0 };
+	float next_meteor = 3.0f, clock = 0.0f;
+
+	void draw(irr::video::IVideoDriver* driver, uint32_t delta_ms) {
+		const auto size = driver->getScreenSize();
+		const float w = static_cast<float>(size.Width), h = static_cast<float>(size.Height);
+		const float dt = std::min(delta_ms, 100u) / 1000.0f;
+		clock += dt;
+		if(stars.empty()) {
+			for(int i = 0; i < count; i++) {
+				Star s{ rnd(), rnd(), 1.0f + rnd() * rnd() * 2.2f, rnd() * 6.283f, 0.6f + rnd() * 1.6f };
+				// keep the title readable: fewer stars over the middle
+				if(spare_title && s.x > 0.25f && s.x < 0.75f && s.y > 0.25f && s.y < 0.62f && rnd() < 0.8f)
+					continue;
+				stars.push_back(s);
+			}
+		}
+		const float scale = h / 720.0f;
+		for(auto& s : stars) {
+			s.y += dt * 0.004f * s.speed; // a very slow drift downwards
+			if(s.y > 1.0f)
+				s.y -= 1.0f;
+			const float twinkle = 0.55f + 0.45f * std::sin(clock * s.speed * 1.7f + s.phase);
+			const auto a = static_cast<irr::u32>((40 + 150 * twinkle * std::min(1.0f, s.size / 2.0f)) * brightness);
+			const int px = static_cast<int>(s.x * w), py = static_cast<int>(s.y * h);
+			const int r = std::max(1, static_cast<int>(s.size * scale));
+			driver->draw2DRectangle(irr::video::SColor(a, 225, 232, 255), irr::core::recti(px, py, px + r, py + r));
+		}
+		next_meteor -= dt;
+		if(meteor.life < 0 && next_meteor <= 0) {
+			meteor = { 0.15f + rnd() * 0.7f, rnd() * 0.35f, 0.0f, 0.0f, 1.0f, 0.10f + rnd() * 0.08f };
+			const float angle = 0.35f + rnd() * 0.5f; // heading down, left or right
+			const float dir = rnd() < 0.5f ? -1.0f : 1.0f;
+			meteor.dx = std::cos(angle) * dir;
+			meteor.dy = std::sin(angle);
+			next_meteor = meteor_min + rnd() * meteor_span;
+		}
+		if(meteor.life >= 0) {
+			const float speed = 0.55f; // screen heights per second
+			meteor.x += meteor.dx * speed * dt * (h / w);
+			meteor.y += meteor.dy * speed * dt;
+			meteor.life -= dt * 1.3f;
+			const float fade = std::min(1.0f, meteor.life * 2.5f) * brightness;
+			const irr::core::vector2df head(meteor.x * w, meteor.y * h);
+			const irr::core::vector2df tail_dir(-meteor.dx, -meteor.dy);
+			const int pieces = 14;
+			for(int i = 0; i < pieces; i++) {
+				const float t0 = static_cast<float>(i) / pieces, t1 = static_cast<float>(i + 1) / pieces;
+				const auto p0 = head + tail_dir * (meteor.length * h * t0);
+				const auto p1 = head + tail_dir * (meteor.length * h * t1);
+				const auto alpha = static_cast<irr::u32>(std::max(0.0f, 230.0f * (1.0f - t0) * fade));
+				const irr::video::SColor c(alpha, 255, 244, 214);
+				const irr::core::position2di a0(static_cast<int>(p0.X), static_cast<int>(p0.Y));
+				const irr::core::position2di a1(static_cast<int>(p1.X), static_cast<int>(p1.Y));
+				driver->draw2DLine(a0, a1, c);
+				if(i < 4) // a slightly thicker, brighter head
+					driver->draw2DLine({ a0.X, a0.Y + 1 }, { a1.X, a1.Y + 1 }, c);
+			}
+			if(meteor.life < 0 || meteor.x < -0.2f || meteor.x > 1.2f || meteor.y > 1.1f)
+				meteor.life = -1;
+		}
+	}
+};
+Sky menu_sky{ 140, 1.0f, 5.0f, 7.0f, true };
+Sky duel_sky{ 90, 0.55f, 9.0f, 10.0f, false }; // dimmer and rarer: it must not distract from the duel
+irr::video::ITexture* galaxy = nullptr;
+
+// A faint band of colour across the sky, made once: soft indigo, violet and teal clouds
+irr::video::ITexture* makeGalaxy(irr::video::IVideoDriver* driver) {
+	const irr::u32 W = 256, H = 144;
+	auto* img = driver->createImage(irr::video::ECF_A8R8G8B8, { W, H });
+	if(!img)
+		return nullptr;
+	struct Cloud { float x, y, r, cr, cg, cb, a; };
+	std::vector<Cloud> clouds;
+	for(int i = 0; i < 26; i++) {
+		const float t = rnd();
+		// along a diagonal band from lower left to upper right
+		const float x = 0.05f + t * 0.9f, y = 0.78f - t * 0.56f + (rnd() - 0.5f) * 0.22f;
+		const int pal = static_cast<int>(rnd() * 3);
+		const float cr[] = { 70, 120, 40 }, cg[] = { 80, 60, 140 }, cb[] = { 200, 190, 170 };
+		clouds.push_back({ x, y, 0.06f + rnd() * 0.14f, cr[pal], cg[pal], cb[pal], 0.35f + rnd() * 0.4f });
+	}
+	for(irr::u32 py = 0; py < H; py++)
+		for(irr::u32 px = 0; px < W; px++) {
+			const float x = px / static_cast<float>(W), y = py / static_cast<float>(H);
+			float r = 0, gg = 0, b = 0, a = 0;
+			for(const auto& c : clouds) {
+				const float dx = (x - c.x) * (W / static_cast<float>(H)), dy = y - c.y;
+				const float k = std::exp(-(dx * dx + dy * dy) / (c.r * c.r)) * c.a;
+				r += c.cr * k; gg += c.cg * k; b += c.cb * k; a += k;
+			}
+			const float alpha = std::min(1.0f, a) * 70.0f; // faint on purpose
+			const float n = a > 0 ? 1.0f / a : 0;
+			img->setPixel(px, py, irr::video::SColor(static_cast<irr::u32>(alpha), static_cast<irr::u32>(std::min(255.f, r * n)),
+													 static_cast<irr::u32>(std::min(255.f, gg * n)), static_cast<irr::u32>(std::min(255.f, b * n))));
+		}
+	auto* tex = driver->addTexture("dual_galaxy", img);
+	img->drop();
+	return tex;
 }
 }
 
@@ -2274,64 +2383,28 @@ void dualScreenDrawStarfield(uint32_t delta_ms) {
 	auto* g = ygo::mainGame;
 	if(!g || !g->driver || g->dInfo.isInLobby)
 		return;
+	menu_sky.draw(g->driver, delta_ms);
+}
+
+// Duels: only over our own dark background, never over a skin's picture
+void dualScreenDrawGalaxy(uint32_t delta_ms) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->driver || !dual_bg[0] || g->imageManager.tBackGround != dual_bg[0])
+		return;
+	if(!galaxy)
+		galaxy = makeGalaxy(g->driver);
 	const auto size = g->driver->getScreenSize();
-	const float w = static_cast<float>(size.Width), h = static_cast<float>(size.Height);
-	const float dt = std::min(delta_ms, 100u) / 1000.0f;
-	star_clock += dt;
-	if(stars.empty()) {
-		for(int i = 0; i < 140; i++) {
-			Star s{ rnd(), rnd(), 1.0f + rnd() * rnd() * 2.2f, rnd() * 6.283f, 0.6f + rnd() * 1.6f };
-			// keep the title readable: fewer stars over the middle
-			if(s.x > 0.25f && s.x < 0.75f && s.y > 0.25f && s.y < 0.62f && rnd() < 0.8f)
-				continue;
-			stars.push_back(s);
-		}
+	if(galaxy) {
+		static float t = 0;
+		t += std::min(delta_ms, 100u) / 1000.0f;
+		const auto breathe = static_cast<irr::u32>(200 + 55 * std::sin(t * 0.25f)); // a slow, barely-there glow
+		const irr::video::SColor c(breathe, 255, 255, 255);
+		const irr::video::SColor colors[4] = { c, c, c, c };
+		const auto ts = galaxy->getOriginalSize();
+		g->driver->draw2DImage(galaxy, irr::core::recti(0, 0, size.Width, size.Height),
+							   irr::core::recti(0, 0, ts.Width, ts.Height), nullptr, colors, true);
 	}
-	const float scale = h / 720.0f;
-	for(auto& s : stars) {
-		s.y += dt * 0.004f * s.speed; // a very slow drift downwards
-		if(s.y > 1.0f)
-			s.y -= 1.0f;
-		const float twinkle = 0.55f + 0.45f * std::sin(star_clock * s.speed * 1.7f + s.phase);
-		const auto a = static_cast<irr::u32>(40 + 150 * twinkle * std::min(1.0f, s.size / 2.0f));
-		const int px = static_cast<int>(s.x * w), py = static_cast<int>(s.y * h);
-		const int r = std::max(1, static_cast<int>(s.size * scale));
-		g->driver->draw2DRectangle(irr::video::SColor(a, 225, 232, 255), irr::core::recti(px, py, px + r, py + r));
-	}
-	// shooting star
-	next_meteor -= dt;
-	if(meteor.life < 0 && next_meteor <= 0) {
-		meteor = { 0.15f + rnd() * 0.7f, rnd() * 0.35f, 0.0f, 0.0f, 1.0f, 0.10f + rnd() * 0.08f };
-		const float angle = 0.35f + rnd() * 0.5f; // heading down, left or right
-		const float dir = rnd() < 0.5f ? -1.0f : 1.0f;
-		meteor.dx = std::cos(angle) * dir;
-		meteor.dy = std::sin(angle);
-		next_meteor = 5.0f + rnd() * 7.0f;
-	}
-	if(meteor.life >= 0) {
-		const float speed = 0.55f; // screen heights per second
-		meteor.x += meteor.dx * speed * dt * (h / w);
-		meteor.y += meteor.dy * speed * dt;
-		meteor.life -= dt * 1.3f;
-		const float fade = std::min(1.0f, meteor.life * 2.5f);
-		const irr::core::vector2df head(meteor.x * w, meteor.y * h);
-		const irr::core::vector2df tail_dir(-meteor.dx, -meteor.dy);
-		const int pieces = 14;
-		for(int i = 0; i < pieces; i++) {
-			const float t0 = static_cast<float>(i) / pieces, t1 = static_cast<float>(i + 1) / pieces;
-			const auto p0 = head + tail_dir * (meteor.length * h * t0);
-			const auto p1 = head + tail_dir * (meteor.length * h * t1);
-			const auto alpha = static_cast<irr::u32>(std::max(0.0f, 230.0f * (1.0f - t0) * fade));
-			const irr::video::SColor c(alpha, 255, 244, 214);
-			g->driver->draw2DLine(irr::core::position2di(static_cast<int>(p0.X), static_cast<int>(p0.Y)),
-								  irr::core::position2di(static_cast<int>(p1.X), static_cast<int>(p1.Y)), c);
-			if(i < 4) // a slightly thicker, brighter head
-				g->driver->draw2DLine(irr::core::position2di(static_cast<int>(p0.X), static_cast<int>(p0.Y) + 1),
-									  irr::core::position2di(static_cast<int>(p1.X), static_cast<int>(p1.Y) + 1), c);
-		}
-		if(meteor.life < 0 || meteor.x < -0.2f || meteor.x > 1.2f || meteor.y > 1.1f)
-			meteor.life = -1;
-	}
+	duel_sky.draw(g->driver, delta_ms);
 }
 
 void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height, bool menu) {
@@ -2440,7 +2513,7 @@ void dualScreenDrawOverlay() {
 		const float e = 1.f - (1.f - pad.grab_anim) * (1.f - pad.grab_anim);
 		const irr::s32 R = static_cast<irr::s32>(r * (3.2f - 1.2f * e));
 		const irr::s32 L = std::max<irr::s32>(4, R / 2);
-		const irr::video::SColor gold(static_cast<irr::u32>(120 + 135 * e), 255, 205, 80);
+		const irr::video::SColor gold(static_cast<irr::u32>(120 + 135 * e), dual_accent.getRed(), dual_accent.getGreen(), dual_accent.getBlue());
 		for(int sx : { -1, 1 })
 			for(int sy : { -1, 1 }) {
 				const irr::core::position2di corner(c.X + sx * R, c.Y + sy * R);
@@ -2450,7 +2523,9 @@ void dualScreenDrawOverlay() {
 				}
 			}
 	}
-	const irr::video::SColor outline(220, 20, 10, 40), ring(255, 200, 160, 255), dot(255, 255, 255, 255);
+	// the theme's accent colour (sent by the companion), with a dark outline for contrast
+	const irr::video::SColor outline(220, 10, 10, 16), ring(255, dual_accent.getRed(), dual_accent.getGreen(), dual_accent.getBlue()),
+		dot(255, 255, 255, 255);
 	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 2), outline, 24);
 	driver->draw2DPolygon(c, static_cast<irr::f32>(r + 1), ring, 24);
 	driver->draw2DPolygon(c, static_cast<irr::f32>(r), ring, 24);
@@ -2523,6 +2598,12 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPickZone(
 		JNIEnv* env, jclass thiz, jint bit) {
 		porting::dualScreenQueue([bit]() { porting::dualScreenPickZone(bit); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetAccent(
+		JNIEnv* env, jclass thiz, jint argb) {
+		const auto c = static_cast<uint32_t>(argb);
+		porting::dualScreenQueue([c]() { porting::dualScreenSetAccent(c); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetting(

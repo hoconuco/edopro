@@ -2150,6 +2150,7 @@ bool Game::MainLoop() {
 			if(current_topdown && imageManager.tBackGround_duel_topdown)
 				bg_texture = imageManager.tBackGround_duel_topdown;
 			DrawBackImage(bg_texture, resized);
+			DUAL_SCREEN(dualScreenDrawGalaxy(delta_time)); // faint galaxy and stars over the dark background
 			DrawBackGround();
 			DrawCards();
 			DrawMisc();
