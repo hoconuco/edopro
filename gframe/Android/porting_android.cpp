@@ -11,6 +11,7 @@
 #include <android_native_app_glue.h>
 #include <jni.h>
 #include <irrlicht.h>
+#include <array>
 #include <vector>
 #include <atomic>
 #include <algorithm>
@@ -808,7 +809,23 @@ struct DualControl {
 
 std::atomic_bool dual_active{ false };       // companion screen is showing
 std::atomic_bool dual_controller{ false };   // last input came from the built-in controller
-std::atomic_bool dual_nintendo{ false };     // face buttons labelled Nintendo style (A right, B bottom); Xbox by default
+std::atomic_bool dual_nintendo{ false };
+// ---- Controller settings from the companion (Settings > Controls) ----
+// Each action is bound to one Android button code (0 = none). The table always comes from the
+// companion: the Xbox/Nintendo scheme gives the defaults, the player's choices go on top.
+enum PadAction { PA_CONFIRM, PA_CANCEL, PA_PRIMARY, PA_SECONDARY, PA_TOGGLE, PA_SHORTCUT, PA_PHASE_PREV, PA_PHASE_NEXT,
+				 PA_TAB_PREV, PA_TAB_NEXT, PA_GRAVE, PA_BANISHED, PA_EXTRA, PA_HIDE_CURSOR, PA_COUNT };
+// the button each action stands for in the rest of the code
+constexpr int32_t pad_canonical[PA_COUNT] = { AKEYCODE_BUTTON_A, AKEYCODE_BUTTON_B, AKEYCODE_BUTTON_Y, AKEYCODE_BUTTON_X,
+	AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_START, AKEYCODE_BUTTON_L1, AKEYCODE_BUTTON_R1, AKEYCODE_BUTTON_L2,
+	AKEYCODE_BUTTON_R2, 0, 0, 0, 0 };
+std::array<std::atomic_int, PA_COUNT> dual_binds{};
+std::atomic_bool dual_binds_set{ false }; // until the companion sends a table, use the scheme as before
+std::atomic_bool dual_capture{ false };   // "press a button" in the settings: the next press is reported, not used
+std::atomic<float> dual_cursor_speed{ 1.0f }, dual_deadzone{ 0.15f };
+std::atomic_int dual_snap{ 2 };           // 0 off, 1 light, 2 normal, 3 strong
+std::atomic_int dual_hide_ms{ 4000 };     // 0: never hide the cursor
+std::atomic_bool dual_invert_scroll{ false };     // face buttons labelled Nintendo style (A right, B bottom); Xbox by default
 std::atomic_bool dual_panel{ false };        // user asked to see the game's side panel again
 std::string dual_last_snapshot;
 
@@ -1162,9 +1179,41 @@ void setNavActive(bool active) {
 
 void handlePadButton(int32_t keycode, bool down) {
 	setControllerActive(true);
-	// Android reports buttons by position (Xbox style: A = bottom, B = right, X = left, Y = top).
-	// On Nintendo-labelled pads like the Duo's, go by the printed letters instead.
-	if(dual_nintendo) {
+	const bool dpad = keycode == AKEYCODE_DPAD_UP || keycode == AKEYCODE_DPAD_DOWN || keycode == AKEYCODE_DPAD_LEFT ||
+		keycode == AKEYCODE_DPAD_RIGHT || keycode == AKEYCODE_DPAD_CENTER;
+	// Settings > Controls is waiting for a button: report it and do nothing else
+	if(dual_capture && !dpad) {
+		if(down) {
+			dual_capture = false;
+			callDualString("dualScreenCaptured", epro::to_wstring(keycode));
+		}
+		return;
+	}
+	if(dual_binds_set && !dpad) {
+		// the player's bindings: find the action on this button
+		int action = -1;
+		for(int a = 0; a < PA_COUNT; a++)
+			if(dual_binds[a] == keycode)
+				action = a;
+		if(action < 0)
+			return; // unbound button
+		if(pad_canonical[action] == 0) { // actions of their own
+			if(down && ygo::mainGame && ygo::mainGame->dInfo.isInDuel) {
+				switch(action) {
+					case PA_GRAVE: dualScreenOpenPile(LOCATION_GRAVE); break;
+					case PA_BANISHED: dualScreenOpenPile(LOCATION_REMOVED); break;
+					case PA_EXTRA: dualScreenOpenPile(LOCATION_EXTRA); break;
+					default: break;
+				}
+			}
+			if(down && action == PA_HIDE_CURSOR)
+				hideCursor();
+			return;
+		}
+		keycode = pad_canonical[action];
+	} else if(dual_nintendo) {
+		// Android reports buttons by position (Xbox style: A = bottom, B = right, X = left, Y = top).
+		// On Nintendo-labelled pads like the Duo's, go by the printed letters instead.
 		switch(keycode) {
 			case AKEYCODE_BUTTON_A: keycode = AKEYCODE_BUTTON_B; break;
 			case AKEYCODE_BUTTON_B: keycode = AKEYCODE_BUTTON_A; break;
@@ -1384,7 +1433,10 @@ void handleBack(bool soft) {
 }
 
 bool isPadKey(int32_t keycode) {
+	if(keycode >= AKEYCODE_BUTTON_1 && keycode <= AKEYCODE_BUTTON_16)
+		return true;
 	switch(keycode) {
+		case AKEYCODE_BUTTON_C: case AKEYCODE_BUTTON_Z: case AKEYCODE_BUTTON_MODE:
 		case AKEYCODE_DPAD_UP: case AKEYCODE_DPAD_DOWN: case AKEYCODE_DPAD_LEFT: case AKEYCODE_DPAD_RIGHT:
 		case AKEYCODE_DPAD_CENTER: case AKEYCODE_BUTTON_A: case AKEYCODE_BUTTON_B: case AKEYCODE_BUTTON_X:
 		case AKEYCODE_BUTTON_Y: case AKEYCODE_BUTTON_L1: case AKEYCODE_BUTTON_R1: case AKEYCODE_BUTTON_L2:
@@ -1501,7 +1553,10 @@ void snapCursorToCard() {
 	auto* g = ygo::mainGame;
 	if(!g)
 		return;
-	const auto target = nearestCardPoint(pad.cx, pad.cy, g->window_size.Height / 6.f);
+	if(dual_snap == 0)
+		return;
+	const float reach = dual_snap == 1 ? 10.f : dual_snap == 3 ? 4.f : 6.f;
+	const auto target = nearestCardPoint(pad.cx, pad.cy, g->window_size.Height / reach);
 	if(target.X < 0)
 		return;
 	if(!pad.grabbed)
@@ -1516,13 +1571,18 @@ void snapCursorToCard() {
 void magnetCursor(float tilt, uint32_t delta_ms) {
 	auto* g = ygo::mainGame;
 	const float h = static_cast<float>(g->window_size.Height);
-	const auto target = nearestCardPoint(pad.cx, pad.cy, h / 11.f);
+	const int snap = dual_snap;
+	if(snap == 0) {
+		pad.grabbed = false;
+		return;
+	}
+	const auto target = nearestCardPoint(pad.cx, pad.cy, h / (snap == 1 ? 16.f : snap == 3 ? 7.f : 11.f));
 	if(target.X < 0) {
 		pad.grabbed = false;
 		return;
 	}
 	// a hard push (full tilt) breaks free; gentle moves get pulled to the card's middle
-	const float pull = std::max(0.f, 1.f - tilt) * 0.018f * delta_ms;
+	const float pull = std::max(0.f, 1.f - tilt) * (snap == 1 ? 0.009f : snap == 3 ? 0.03f : 0.018f) * delta_ms;
 	pad.cx += (target.X - pad.cx) * std::min(1.f, pull);
 	pad.cy += (target.Y - pad.cy) * std::min(1.f, pull);
 	const float dx = target.X - pad.cx, dy = target.Y - pad.cy;
@@ -1564,7 +1624,8 @@ void prefetchImages() {
 void updateCursor(uint32_t delta_ms) {
 	if(!dual_controller)
 		return;
-	auto dead = [](float v) { return std::abs(v) < 0.15f ? 0.f : v; };
+	const float dz = dual_deadzone;
+	auto dead = [dz](float v) { return std::abs(v) < dz ? 0.f : v; };
 	float mx = dead(pad.lx), my = dead(pad.ly);
 	// Ease-in curve: small tilts for precision, full tilt to cross the screen quickly
 	mx = mx * std::abs(mx);
@@ -1582,8 +1643,8 @@ void updateCursor(uint32_t delta_ms) {
 		showCursor();
 		const float tilt = std::min(1.f, std::sqrt(mx * mx + my * my));
 		// over a card the cursor slows down (friction) unless the stick is pushed hard
-		const float friction = pad.grabbed && tilt < 0.8f ? 0.45f : 1.f;
-		const float speed = size.Width * 1.1f / 1000.f * friction; // full screen width in ~0.9s
+		const float friction = pad.grabbed && tilt < 0.8f ? (dual_snap == 3 ? 0.3f : dual_snap == 1 ? 0.7f : 0.45f) : 1.f;
+		const float speed = size.Width * 1.1f / 1000.f * friction * dual_cursor_speed; // full width in ~0.9s at 100%
 		pad.cx = std::min(std::max(pad.cx + mx * speed * delta_ms, 0.f), size.Width - 1.f);
 		pad.cy = std::min(std::max(pad.cy + my * speed * delta_ms, 0.f), size.Height - 1.f);
 		if(ygo::mainGame->dInfo.isInDuel)
@@ -1596,11 +1657,11 @@ void updateCursor(uint32_t delta_ms) {
 	} else if(!pad.hidden && !pad.lmb && !pad.rmb) {
 		// hide after a few quiet seconds
 		pad.idle_ms += delta_ms;
-		if(pad.idle_ms > 4000)
+		if(dual_hide_ms > 0 && pad.idle_ms > static_cast<uint32_t>(dual_hide_ms))
 			hideCursor();
 	}
 	// Right stick scrolls lists and card text
-	const float ry = dead(pad.ry);
+	const float ry = dual_invert_scroll ? -dead(pad.ry) : dead(pad.ry);
 	if(dual_active) {
 		// right stick scrolls whatever the companion screen is showing
 		if(ry != 0.f) {
@@ -2238,6 +2299,24 @@ irr::video::ITexture* dual_bg_orig[4] = {};
 // freed textures (without freeing them again) and ask the companion to paint them once more.
 irr::video::SColor dual_accent(255, 200, 160, 255); // cursor colour: the companion theme's accent
 
+void dualScreenSetBindings(const std::vector<int>& codes) {
+	for(int a = 0; a < PA_COUNT; a++)
+		dual_binds[a] = a < static_cast<int>(codes.size()) ? codes[a] : 0;
+	dual_binds_set = true;
+}
+
+void dualScreenCaptureButton(bool on) {
+	dual_capture = on;
+}
+
+void dualScreenSetPadOptions(int speed_pct, int snap, int hide_ms, int deadzone_pct, bool invert_scroll) {
+	dual_cursor_speed = std::min(std::max(speed_pct, 25), 300) / 100.f;
+	dual_snap = std::min(std::max(snap, 0), 3);
+	dual_hide_ms = std::max(hide_ms, 0);
+	dual_deadzone = std::min(std::max(deadzone_pct, 2), 60) / 100.f;
+	dual_invert_scroll = invert_scroll;
+}
+
 void dualScreenSetAccent(uint32_t argb) {
 	dual_accent = irr::video::SColor(255, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
 }
@@ -2598,6 +2677,24 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPickZone(
 		JNIEnv* env, jclass thiz, jint bit) {
 		porting::dualScreenQueue([bit]() { porting::dualScreenPickZone(bit); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetBindings(
+		JNIEnv* env, jclass thiz, jintArray codes) {
+		const auto n = env->GetArrayLength(codes);
+		std::vector<int> v(static_cast<size_t>(n));
+		env->GetIntArrayRegion(codes, 0, n, reinterpret_cast<jint*>(v.data()));
+		porting::dualScreenSetBindings(v); // atomics: safe from the UI thread
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenCaptureButton(
+		JNIEnv* env, jclass thiz, jboolean on) {
+		porting::dualScreenCaptureButton(on);
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetPadOptions(
+		JNIEnv* env, jclass thiz, jint speed, jint snap, jint hide_ms, jint deadzone, jboolean invert) {
+		porting::dualScreenSetPadOptions(speed, snap, hide_ms, deadzone, invert);
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetAccent(
