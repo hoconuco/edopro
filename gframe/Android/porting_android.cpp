@@ -1764,10 +1764,14 @@ void sendSnapshot() {
 		auto& f = g->dField;
 		auto list = [&](const wchar_t* kind, irr::gui::IGUIElement* window, const std::vector<ygo::ClientCard*>& cards) {
 			out += epro::format(L"cardlist\t{}\t{}\n", kind, cleanText(window->getText()));
+			// ordering cards (deck top/bottom, chain order): the number given to each card so far
+			const bool sorting = &cards == &f.selectable_cards && !f.sort_list.empty() && f.sort_list.size() >= cards.size();
+			if(sorting)
+				out += L"sorting\n";
 			for(size_t i = 0; i < cards.size(); i++) {
 				const auto* c = cards[i];
-				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
-									static_cast<int>(c->location));
+				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
+									static_cast<int>(c->location), sorting ? f.sort_list[i] : 0);
 			}
 		};
 		if(reallyVisible(g->wCardSelect))
