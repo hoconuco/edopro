@@ -2290,7 +2290,7 @@ void sendSnapshot() {
 		if(text.empty())
 			text = cleanText(window->getText());
 		if(text.empty())
-			text = L"Make your choice";
+			text = L"Choose an option";
 		out += epro::format(L"prompt\t{}\n", text);
 	};
 	prompt(g->wQuery, g->stQMessage);
