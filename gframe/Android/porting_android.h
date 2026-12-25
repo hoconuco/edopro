@@ -13,6 +13,10 @@ class IrrlichtDevice;
 struct SEvent;
 }
 
+namespace ygo {
+class ClientCard;
+}
+
 struct android_app;
 
 namespace porting {
@@ -104,6 +108,12 @@ void dualScreenSetNintendoLayout(bool nintendo);
 void dualScreenTogglePanel();
 /** True while the side panel is hidden and the field should fill the game screen. **/
 bool dualScreenWideField();
+/** True while the controller's selection frame marks the card or zone on the field. **/
+bool dualScreenFieldCursor();
+/** Size of a card when drawn: a little bigger for the hand card under the selection frame. **/
+float dualScreenCardScale(const ygo::ClientCard* card);
+void dualScreenCardOp(int index, int op);
+void dualScreenCloseList();
 
 static inline bool pathIsUri(epro::path_stringview path) {
 	return starts_with(path, EPRO_TEXT("content://"));

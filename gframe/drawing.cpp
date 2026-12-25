@@ -10,6 +10,7 @@
 #include "custom_skin_enum.h"
 #include "image_manager.h"
 #include "fmt.h"
+#include "porting.h"
 
 namespace ygo {
 void Game::DrawSelectionLine(const Materials::QuadVertex vec, bool strip, int width, irr::video::SColor color) {
@@ -193,6 +194,10 @@ void Game::DrawBackGround() {
 		vertex = matManager.getExtra()[dField.hovered_controler];
 	if(!vertex)
 		return;
+#if EDOPRO_ANDROID
+	if(porting::dualScreenFieldCursor())
+		return; // the selection frame marks it, without covering the zone
+#endif
 	driver->setMaterial(matManager.mSelField);
 	driver->drawVertexPrimitiveList(vertex, 4, matManager.iRectangle, 2);
 }
@@ -371,6 +376,13 @@ void Game::DrawCard(ClientCard* pcard) {
 	matManager.mCard.AmbientColor = 0xffffffff;
 	matManager.mCard.DiffuseColor = ((int)std::round(pcard->curAlpha) << 24) | 0xffffff;
 	driver->setTransform(irr::video::ETS_WORLD, pcard->mTransform);
+#if EDOPRO_ANDROID
+	if(const float scale = porting::dualScreenCardScale(pcard); scale != 1.f) {
+		irr::core::matrix4 bigger;
+		bigger.setScale(irr::core::vector3df(scale, scale, 1.f));
+		driver->setTransform(irr::video::ETS_WORLD, pcard->mTransform * bigger);
+	}
+#endif
 	auto m22 = pcard->mTransform(2, 2);
 	if(m22 > -0.99 || pcard->is_moving) {
 		matManager.mCard.setTexture(0, imageManager.GetTextureCard(pcard->code, imgType::ART));

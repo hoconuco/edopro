@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <utility>
 #include <unistd.h>
 #include <netinet/in.h>
 #include "../log.h"
@@ -1019,6 +1020,64 @@ std::wstring cleanText(const wchar_t* text) {
 	return ret;
 }
 
+/* ---- card lists: looking at a pile, and acting on its cards ---- */
+
+// The card selection window is also used just to show cards ("View"): nothing to choose there.
+bool selectIsView() {
+	auto* g = ygo::mainGame;
+	if(!reallyVisible(g->wCardSelect))
+		return false;
+	if(g->dInfo.isReplay || g->dInfo.player_type == 7)
+		return true;
+	switch(g->dInfo.curMsg) {
+		case MSG_WAITING:
+			return true;
+		case MSG_SELECT_IDLECMD: case MSG_SELECT_BATTLECMD: case MSG_SELECT_CHAIN:
+			return g->dField.list_command == COMMAND_LIST;
+		default:
+			return false; // MSG_CONFIRM_CARDS too: there the game waits for the OK
+	}
+}
+
+// A list that is only being looked at is open (and is what the companion shows)
+bool viewListOpen() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel)
+		return false;
+	return reallyVisible(g->wCardSelect) ? selectIsView() : reallyVisible(g->wCardDisplay);
+}
+
+// Can a card be activated right now, straight from a list?
+bool canActFromList() {
+	auto* g = ygo::mainGame;
+	if(g->dInfo.isReplay || g->dInfo.player_type == 7)
+		return false;
+	if(g->wQuery->isVisible() || g->wOptions->isVisible() || g->wPosSelect->isVisible() || g->wCardSelect->isVisible())
+		return false; // another question comes first
+	const auto msg = g->dInfo.curMsg;
+	return msg == MSG_SELECT_IDLECMD || msg == MSG_SELECT_BATTLECMD || msg == MSG_SELECT_CHAIN;
+}
+
+constexpr uint32_t LIST_OPS = COMMAND_ACTIVATE | COMMAND_SPSUMMON | COMMAND_RESET;
+constexpr int PILES = LOCATION_DECK | LOCATION_GRAVE | LOCATION_REMOVED | LOCATION_EXTRA;
+
+int view_location = 0, view_player = 0; // the pile in the display window
+
+// Show a pile: the only list on screen, with no action menu left over from the field
+void openPileView(int location, int player) {
+	auto* g = ygo::mainGame;
+	if(reallyVisible(g->wCardSelect) && !selectIsView())
+		return; // a real choice is open
+	g->wCmdMenu->setVisible(false);
+	if(reallyVisible(g->wCardSelect))
+		g->wCardSelect->setVisible(false);
+	if(reallyVisible(g->wCardDisplay) && view_location == location && view_player == player)
+		return;
+	view_location = location;
+	view_player = player;
+	g->dField.ShowPileDisplayCards(location, player);
+}
+
 void clickElement(irr::gui::IGUIElement* e) {
 	if(!reallyVisible(e) || !e->isEnabled())
 		return;
@@ -1040,8 +1099,80 @@ void clickElement(irr::gui::IGUIElement* e) {
 		ygo::mainGame->device->postEventFromUser(ev);
 }
 
+void closeViewList() {
+	auto* g = ygo::mainGame;
+	if(reallyVisible(g->wCardSelect)) {
+		if(selectIsView())
+			clickElement(g->btnSelectOK);
+		return;
+	}
+	clickElement(g->btnDisplayOK);
+}
+
+// Activate / Special Summon one card of a pile, chosen in a list. It goes through the game's own
+// button, which ignores presses while a window is still fading: wait for that, but not for long.
+struct { ygo::ClientCard* card = nullptr; uint32_t op = 0; uint8_t msg = 0; uint32_t wait_ms = 0; } pending_op;
+
+void queueCardOp(ygo::ClientCard* card, uint32_t op) {
+	pending_op = { card, op, static_cast<uint8_t>(ygo::mainGame->dInfo.curMsg), 0 };
+}
+
+void runPendingCardOp(uint32_t delta_ms) {
+	if(!pending_op.card)
+		return;
+	auto* g = ygo::mainGame;
+	auto& f = g->dField;
+	pending_op.wait_ms += delta_ms;
+	if(!g->dInfo.isInDuel || g->dInfo.curMsg != pending_op.msg || !canActFromList() || pending_op.wait_ms > 1500) {
+		pending_op.card = nullptr;
+		return;
+	}
+	if(!g->fadingList.empty())
+		return;
+	auto* card = pending_op.card;
+	const auto op = pending_op.op;
+	pending_op.card = nullptr;
+	// only a card that is still in one of the piles (never a stale pointer)
+	bool found = false;
+	for(int p = 0; p < 2; p++)
+		for(auto* pile : { &f.deck[p], &f.grave[p], &f.remove[p], &f.extra[p] })
+			found = found || std::find(pile->begin(), pile->end(), card) != pile->end();
+	if(!found || !(card->cmdFlag & op))
+		return;
+	g->wCardDisplay->setVisible(false);
+	f.clicked_card = card;
+	f.command_card = card;
+	f.command_controler = card->controler;
+	f.command_location = static_cast<uint16_t>(card->location);
+	f.command_sequence = card->sequence;
+	f.list_command = 0; // this very card, not "pick one from the pile"
+	f.ShowMenu(op, 0, 0);
+	clickElement(op == COMMAND_ACTIVATE ? g->btnActivate : op == COMMAND_SPSUMMON ? g->btnSPSummon : g->btnReset);
+}
+
+// One thing at a time on the companion screen: windows that make no sense together get closed
+void tidyWindows() {
+	auto* g = ygo::mainGame;
+	auto& f = g->dField;
+	if(!dual_active || !g->dInfo.isInDuel)
+		return;
+	if(g->wCmdMenu->isVisible()) {
+		// a pile clicked on the field: open its cards, which carry their own actions
+		const int loc = f.command_location;
+		if((loc & PILES) && (loc != LOCATION_DECK || g->dInfo.isSingleMode) && !g->btnOperation->isVisible())
+			openPileView(loc, f.command_controler);
+		else if(reallyVisible(g->wCardDisplay))
+			g->wCardDisplay->setVisible(false); // a card's own actions replace the list
+	}
+	if(g->wCardSelect->isVisible() && g->wCardDisplay->isVisible())
+		g->wCardDisplay->setVisible(false);
+}
+
 void handleBack(bool soft = false); // the Back button, further down; soft: B, never exits a screen or the app
 bool clickRole(DualRole role) {
+	// looking at a list: a question waiting behind it must not be answered unseen
+	if((role == DR_PRIMARY || role == DR_SECONDARY) && viewListOpen())
+		return false;
 	const auto controls = collectControls();
 	for(const auto& c : controls) {
 		if(c.role == role && reallyVisible(c.element) && c.element->isEnabled() && roleApplies(c, controls)) {
@@ -1107,6 +1238,13 @@ struct PadState {
 	bool swallow_a = false, swallow_b = false; // a press used for yes/no: drop its release too
 	bool grabbed = false;  // sitting on a card: drawn as a grab ring
 	float grab_anim = 0;   // 0..1, the ring closing in
+	// selection mode: the cursor sits on one card or zone and jumps to the next
+	bool jump = false;     // selection mode is on
+	bool away = false;     // put away by the player ("Hide cursor"): not even the dimmed frame
+	int spot = -1;         // the card or zone it is on
+	int dir = 0;           // direction the stick is held in (1 left, 2 right, 3 up, 4 down)
+	float repeat_ms = 0;   // until the next jump while it stays held
+	uint32_t frame_ms = 16;
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -1145,6 +1283,7 @@ void hideCursor() {
 
 void showCursor() {
 	pad.idle_ms = 0;
+	pad.away = false;
 	if(!pad.hidden)
 		return;
 	pad.hidden = false;
@@ -1172,12 +1311,84 @@ void setControllerActive(bool active) {
 std::atomic_bool dual_nav{ false }; // controller is on the companion screen's buttons
 std::atomic_bool dual_keyboard{ false }; // the companion's keyboard is open: every button types
 
+bool nav_auto = false; // a list opened and took the controller; it goes back to the field afterwards
+
 void setNavActive(bool active) {
-	if(active)
+	if(active) {
 		hideCursor();
+		pad.lmb = pad.rmb = false; // a button held across the switch must not stay down on the field
+	} else {
+		nav_auto = false;
+	}
 	if(dual_nav.exchange(active) == active)
 		return;
+	if(!active && pad.jump && dual_controller)
+		showCursor(); // back on the card it was on
 	callDualString("dualScreenNav", active ? L"on" : L"off");
+}
+
+bool askCompanionBack(); // further down
+
+// With the controller on a list below, B closes it or presses its Cancel / Finish button.
+// What B would do there, for the hint on the companion screen (empty: back to the field).
+std::wstring navBackLabel() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel)
+		return L"";
+	if(viewListOpen())
+		return L"Close";
+	if(!reallyVisible(g->wCardSelect) && !reallyVisible(g->wOptions))
+		return L"";
+	if(reallyVisible(g->btnCancelOrFinish) && g->btnCancelOrFinish->isEnabled())
+		return cleanText(g->btnCancelOrFinish->getText());
+	const auto msg = g->dInfo.curMsg;
+	if(reallyVisible(g->wOptions) && (msg == MSG_SELECT_IDLECMD || msg == MSG_SELECT_BATTLECMD))
+		return L"Back"; // picking which effect to use: nothing sent yet
+	return L"";
+}
+
+bool navBack() {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel)
+		return false;
+	if(askCompanionBack()) // its full card view, or the card picked in a list
+		return true;
+	if(navBackLabel().empty())
+		return false;
+	if(viewListOpen())
+		closeViewList();
+	else if(reallyVisible(g->btnCancelOrFinish))
+		clickElement(g->btnCancelOrFinish);
+	else
+		g->dField.CancelOrFinish();
+	return true;
+}
+
+// A list that opens takes the controller; once it's gone the cursor is back where it was
+void updateAutoNav(uint32_t delta_ms) {
+	auto* g = ygo::mainGame;
+	static bool was_open = false;
+	static uint32_t closed_ms = 0;
+	const bool open = dual_active && g->dInfo.isInDuel && !dual_panel &&
+		(viewListOpen() || reallyVisible(g->wCardSelect) || reallyVisible(g->wOptions));
+	if(open) {
+		closed_ms = 0;
+		if(!was_open && dual_controller && !dual_nav) {
+			setNavActive(true);
+			nav_auto = true;
+		}
+		was_open = true;
+		return;
+	}
+	if(!was_open)
+		return;
+	closed_ms += delta_ms; // the next question often follows right away: don't flicker in between
+	if(closed_ms < 250 && g->dInfo.isInDuel)
+		return;
+	was_open = false;
+	if(nav_auto && dual_nav)
+		setNavActive(false);
+	nav_auto = false;
 }
 
 void handlePadButton(int32_t keycode, bool down) {
@@ -1209,8 +1420,10 @@ void handlePadButton(int32_t keycode, bool down) {
 					default: break;
 				}
 			}
-			if(down && action == PA_HIDE_CURSOR)
+			if(down && action == PA_HIDE_CURSOR) {
 				hideCursor();
+				pad.away = true;
+			}
 			return;
 		}
 		keycode = pad_canonical[action];
@@ -1268,6 +1481,7 @@ void handlePadButton(int32_t keycode, bool down) {
 			case AKEYCODE_DPAD_CENTER:
 				if(dual_nav) {
 					if(down) callDualString("dualScreenNav", L"press");
+					else pad.swallow_a = false;
 					return;
 				}
 				// A answers yes when something is asked (confirm, summon, activate, OK)
@@ -1282,7 +1496,10 @@ void handlePadButton(int32_t keycode, bool down) {
 				break;
 			case AKEYCODE_BUTTON_B:
 				if(dual_nav) {
-					if(down) setNavActive(false); // back to the field
+					if(down && !navBack())
+						setNavActive(false); // back to the field
+					if(!down)
+						pad.swallow_b = false;
 					return;
 				}
 				// B answers no / cancels when something is asked, and steps back in the menus
@@ -1388,6 +1605,10 @@ void handleBack(bool soft) {
 	}
 	if(askCompanionBack())
 		return;
+	if(viewListOpen()) { // before any question behind it
+		closeViewList();
+		return;
+	}
 	auto press = [](irr::gui::IGUIElement* e) {
 		if(reallyVisible(e) && e->isEnabled()) {
 			clickElement(e);
@@ -1603,6 +1824,278 @@ void magnetCursor(float tilt, uint32_t delta_ms) {
 	pad.grabbed = close;
 }
 
+/* ---- selection mode: the cursor jumps between the cards and zones of the field ---- */
+
+using Quad = std::array<irr::core::vector2df, 4>; // top left, top right, bottom right, bottom left
+struct FieldSpot {
+	int id;                       // player, location and sequence
+	irr::core::vector2df point;   // where a click lands on it
+	Quad quad;                    // its outline on screen
+	bool empty;
+};
+FieldSpot pad_target{ -1, {}, {}, true };
+
+constexpr int spotId(int player, int location, int sequence) {
+	return (player << 28) | (location << 8) | sequence;
+}
+
+bool toScreen(const irr::core::vector3df& pos, irr::core::vector2df& out) {
+	auto* g = ygo::mainGame;
+	const auto p = g->smgr->getSceneCollisionManager()->getScreenCoordinatesFrom3DPosition(pos, g->camera);
+	out.set(static_cast<float>(p.X), static_cast<float>(p.Y));
+	return p.X > -5000 && p.Y > -5000;
+}
+
+// Same corner order for every card, however it is turned, so the frame never twists on its way
+void sortCorners(Quad& q) {
+	const auto mid = (q[0] + q[1] + q[2] + q[3]) * 0.25f;
+	std::sort(q.begin(), q.end(), [&](const irr::core::vector2df& a, const irr::core::vector2df& b) {
+		return std::atan2(a.Y - mid.Y, a.X - mid.X) < std::atan2(b.Y - mid.Y, b.X - mid.X);
+	});
+}
+
+bool cardQuad(const ygo::ClientCard* c, Quad& q) {
+	const float scale = dualScreenCardScale(c);
+	for(int i = 0; i < 4; i++) {
+		auto v = ygo::matManager.vCardFront[i].Pos;
+		v.X *= scale;
+		v.Y *= scale;
+		c->mTransform.transformVect(v);
+		if(!toScreen(v, q[i]))
+			return false;
+	}
+	sortCorners(q);
+	return true;
+}
+
+std::vector<FieldSpot> fieldSpots() {
+	auto* g = ygo::mainGame;
+	auto& f = g->dField;
+	auto& mat = ygo::matManager;
+	std::vector<FieldSpot> spots;
+	// Hands: cards overlap when there are many, so aim at a part of the card that isn't covered
+	for(int p = 0; p < 2; p++) {
+		const auto& hand = f.hand[p];
+		auto hit = [&](const irr::core::position2di& at) -> const ygo::ClientCard* { // as the game decides it
+			if(p == 0) {
+				for(auto it = hand.rbegin(); it != hand.rend(); ++it)
+					if((*it)->hand_collision.isPointInside(at))
+						return *it;
+			} else {
+				for(auto* c : hand)
+					if(c->hand_collision.isPointInside(at))
+						return c;
+			}
+			return nullptr;
+		};
+		for(size_t i = 0; i < hand.size(); i++) {
+			const auto* c = hand[i];
+			if(!c)
+				continue;
+			const auto& box = c->hand_collision;
+			auto at = box.getCenter();
+			for(int step = 1; step <= 9 && hit(at) != c; step++)
+				for(int side : { -1, 1 }) {
+					const irr::core::position2di there(box.getCenter().X + side * step * box.getWidth() / 20, box.getCenter().Y);
+					if(hit(there) == c) {
+						at = there;
+						break;
+					}
+				}
+			FieldSpot s{ spotId(p, LOCATION_HAND, static_cast<int>(i)), { static_cast<float>(at.X), static_cast<float>(at.Y) }, {}, false };
+			if(cardQuad(c, s.quad))
+				spots.push_back(s);
+		}
+	}
+	auto zone = [&](int p, int location, int sequence, const std::array<irr::core::vector3df, 4>& corners, const ygo::ClientCard* card) {
+		FieldSpot s{ spotId(p, location, sequence), {}, {}, card == nullptr };
+		const auto mid = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25f;
+		if(!toScreen(mid, s.point) || s.point.X < 0 || s.point.Y < 0)
+			return;
+		if(!card || !cardQuad(card, s.quad)) {
+			for(int i = 0; i < 4; i++)
+				if(!toScreen(corners[i], s.quad[i]))
+					return;
+			sortCorners(s.quad);
+		}
+		spots.push_back(s);
+	};
+	auto quad = [](const irr::video::S3DVertex* v) {
+		return std::array<irr::core::vector3df, 4>{ v[0].Pos, v[1].Pos, v[2].Pos, v[3].Pos };
+	};
+	auto top = [](const std::vector<ygo::ClientCard*>& pile) -> const ygo::ClientCard* { return pile.empty() ? nullptr : pile.back(); };
+	const bool three_columns = g->dInfo.HasFieldFlag(DUEL_3_COLUMNS_FIELD);
+	const bool separate_pzones = g->dInfo.HasFieldFlag(DUEL_SEPARATE_PZONE);
+	for(int p = 0; p < 2; p++) {
+		for(int i = three_columns ? 1 : 0; i < (three_columns ? 4 : 5); i++) {
+			zone(p, LOCATION_MZONE, i, quad(mat.vFieldMzone[p][i]), f.mzone[p][i]);
+			zone(p, LOCATION_SZONE, i, quad(mat.getSzone()[p][i]), f.szone[p][i]);
+		}
+		zone(p, LOCATION_SZONE, 5, quad(mat.getSzone()[p][5]), f.szone[p][5]);
+		if(separate_pzones)
+			for(int i = 6; i < 8; i++)
+				zone(p, LOCATION_SZONE, i, quad(mat.getSzone()[p][i]), f.szone[p][i]);
+		zone(p, LOCATION_DECK, 0, quad(mat.getDeck()[p]), top(f.deck[p]));
+		zone(p, LOCATION_GRAVE, 0, quad(mat.getGrave()[p]), top(f.grave[p]));
+		zone(p, LOCATION_REMOVED, 0, quad(mat.getRemove()[p]), top(f.remove[p]));
+		zone(p, LOCATION_EXTRA, 0, quad(mat.getExtra()[p]), top(f.extra[p]));
+		if(f.skills[p])
+			zone(p, LOCATION_SKILL, 0, quad(mat.getSkill()[p]), f.skills[p]);
+	}
+	// the two Extra Monster Zones are shared: whoever has a monster there
+	if(g->dInfo.HasFieldFlag(DUEL_EMZONE))
+		for(int i = 5; i < 7; i++) {
+			const auto* c = f.mzone[0][i] ? f.mzone[0][i] : f.mzone[1][11 - i];
+			zone(0, LOCATION_MZONE, i, quad(mat.vFieldMzone[0][i]), c);
+		}
+	if(f.conti_act) {
+		const auto& v = mat.vFieldContiAct[three_columns ? 1 : 0];
+		zone(0, POSITION_HINT, 0, { v[0], v[1], v[2], v[3] }, nullptr);
+	}
+	return spots;
+}
+
+// Selection mode needs a duel and nothing else to point at on the game screen
+bool jumpWanted() {
+	auto* g = ygo::mainGame;
+	if(!g->dInfo.isInDuel || !dual_active || dual_panel || dual_snap == 0 || !g->camera ||
+	   g->dInfo.isReplay || g->dInfo.player_type == 7)
+		return false;
+	for(auto* e : { static_cast<irr::gui::IGUIElement*>(g->wANNumber), static_cast<irr::gui::IGUIElement*>(g->wANCard),
+				   static_cast<irr::gui::IGUIElement*>(g->wANAttribute), static_cast<irr::gui::IGUIElement*>(g->wANRace),
+				   static_cast<irr::gui::IGUIElement*>(g->gSettings.window), static_cast<irr::gui::IGUIElement*>(g->wHand),
+				   static_cast<irr::gui::IGUIElement*>(g->wFileSave) })
+		if(reallyVisible(e))
+			return false;
+	const auto& children = g->env->getRootGUIElement()->getChildren();
+	for(auto it = children.begin(); it != children.end(); ++it) {
+		const auto type = (*it)->getType();
+		if((*it)->isVisible() && (type == irr::gui::EGUIET_MESSAGE_BOX || type == irr::gui::EGUIET_MODAL_SCREEN))
+			return false;
+	}
+	return true;
+}
+
+// The way back: moving up out of the hand and down again returns to the same card
+std::vector<std::pair<int, int>> pad_trail; // {spot left, direction taken}
+
+const FieldSpot* nextSpot(const std::vector<FieldSpot>& spots, const FieldSpot& from, int dir) {
+	const int opposite = dir == 1 ? 2 : dir == 2 ? 1 : dir == 3 ? 4 : 3;
+	if(!pad_trail.empty() && pad_trail.back().second == opposite) {
+		const int id = pad_trail.back().first;
+		pad_trail.pop_back();
+		for(const auto& s : spots)
+			if(s.id == id)
+				return &s;
+	}
+	const FieldSpot* best = nullptr;
+	// straight ahead first; if there's nothing, anything on that side
+	for(float cone : { 1.6f, 12.f }) {
+		float best_score = 1e9f;
+		for(const auto& s : spots) {
+			if(s.id == from.id)
+				continue;
+			const float dx = s.point.X - from.point.X, dy = s.point.Y - from.point.Y;
+			const float along = dir == 1 ? -dx : dir == 2 ? dx : dir == 3 ? -dy : dy;
+			const float across = std::abs(dir <= 2 ? dy : dx);
+			if(along < 4.f || across > along * cone)
+				continue;
+			const float score = along + 2.2f * across;
+			if(score < best_score) {
+				best_score = score;
+				best = &s;
+			}
+		}
+		if(best)
+			break;
+	}
+	if(best) {
+		if(!pad_trail.empty() && (pad_trail.back().second <= 2) != (dir <= 2))
+			pad_trail.clear(); // turned a corner: the old way back no longer applies
+		pad_trail.emplace_back(from.id, dir);
+		if(pad_trail.size() > 12)
+			pad_trail.erase(pad_trail.begin());
+	}
+	return best;
+}
+
+void updateSelection(uint32_t delta_ms) {
+	const auto spots = fieldSpots();
+	if(spots.empty())
+		return;
+	const FieldSpot* cur = nullptr;
+	for(const auto& s : spots)
+		if(s.id == pad.spot)
+			cur = &s;
+	if(!cur) {
+		// first time: the first card in hand. Later (the card left): whatever is closest
+		if(pad.spot == -1)
+			for(const auto& s : spots)
+				if(s.id == spotId(0, LOCATION_HAND, 0))
+					cur = &s;
+		float best = 1e12f;
+		if(!cur)
+			for(const auto& s : spots) {
+				const float dx = s.point.X - pad.cx, dy = s.point.Y - pad.cy;
+				if(dx * dx + dy * dy < best) {
+					best = dx * dx + dy * dy;
+					cur = &s;
+				}
+			}
+		pad_trail.clear();
+	}
+	const float ax = std::abs(pad.lx), ay = std::abs(pad.ly);
+	const float tilt = std::max(ax, ay);
+	if(tilt > (pad.dir ? 0.35f : 0.5f)) {
+		int dir = ax > ay ? (pad.lx < 0 ? 1 : 2) : (pad.ly < 0 ? 3 : 4);
+		if(pad.dir && dir != pad.dir && std::abs(ax - ay) < 0.2f)
+			dir = pad.dir; // near a diagonal: keep going the same way
+		const bool from_below = dual_nav;
+		setNavActive(false); // the left stick always means the field
+		if(from_below) {
+			// coming from the bottom screen: first light up where the cursor is, then move
+			showCursor();
+			pad.dir = dir;
+			pad.repeat_ms = 320;
+		} else {
+			bool step = false;
+			if(dir != pad.dir) {
+				pad.dir = dir;
+				pad.repeat_ms = 320;
+				step = true;
+			} else {
+				pad.repeat_ms -= delta_ms;
+				if(pad.repeat_ms <= 0) {
+					pad.repeat_ms = 130.f / dual_cursor_speed;
+					step = true;
+				}
+			}
+			if(step) {
+				if(const auto* next = nextSpot(spots, *cur, dir))
+					cur = next;
+				showCursor();
+			}
+		}
+		pad.idle_ms = 0;
+	} else {
+		pad.dir = 0;
+		if(!pad.hidden && !pad.lmb && !pad.rmb) {
+			pad.idle_ms += delta_ms;
+			if(dual_hide_ms > 0 && pad.idle_ms > static_cast<uint32_t>(dual_hide_ms))
+				hideCursor(); // the frame stays, dimmed
+		}
+	}
+	pad.spot = cur->id;
+	pad_target = *cur;
+	// follow the card if it moved (the hand closes up, a card is drawn)
+	if(std::abs(pad.cx - cur->point.X) >= 1.f || std::abs(pad.cy - cur->point.Y) >= 1.f) {
+		pad.cx = cur->point.X;
+		pad.cy = cur->point.Y;
+		if(!pad.hidden)
+			postMouse(irr::EMIE_MOUSE_MOVED);
+	}
+}
+
 // Fetch pictures before they're needed: everything visible in a duel, the deck and the
 // first search results in the deck editor. The downloader skips what it already has.
 void prefetchImages() {
@@ -1633,15 +2126,27 @@ void prefetchImages() {
 }
 
 void updateCursor(uint32_t delta_ms) {
-	if(!dual_controller)
+	pad.frame_ms = delta_ms;
+	if(!dual_controller) {
+		pad.jump = false;
 		return;
+	}
+	const bool jump = jumpWanted();
+	if(jump != pad.jump) {
+		pad.jump = jump;
+		pad.dir = 0;
+		pad.grabbed = pad.moving = false;
+		pad_target.id = -1;
+	}
+	if(!ygo::mainGame->dInfo.isInDuel)
+		pad.spot = -1;
 	const float dz = dual_deadzone;
 	auto dead = [dz](float v) { return std::abs(v) < dz ? 0.f : v; };
 	float mx = dead(pad.lx), my = dead(pad.ly);
 	// Ease-in curve: small tilts for precision, full tilt to cross the screen quickly
 	mx = mx * std::abs(mx);
 	my = my * std::abs(my);
-	if(mx != 0.f || my != 0.f)
+	if(!pad.jump && (mx != 0.f || my != 0.f))
 		setNavActive(false); // the left stick always means the field
 	if(!dual_active) {
 		if(pad.left || pad.hatx < -0.5f) mx = -0.6f;
@@ -1650,7 +2155,9 @@ void updateCursor(uint32_t delta_ms) {
 		if(pad.down || pad.haty > 0.5f) my = 0.6f;
 	}
 	const auto& size = ygo::mainGame->window_size;
-	if(mx != 0.f || my != 0.f) {
+	if(pad.jump) {
+		updateSelection(delta_ms);
+	} else if(mx != 0.f || my != 0.f) {
 		showCursor();
 		const float tilt = std::min(1.f, std::sqrt(mx * mx + my * my));
 		// over a card the cursor slows down (friction) unless the stick is pushed hard
@@ -1843,8 +2350,40 @@ void sendSnapshot() {
 								st.in_side, st.limit, st.can_add ? 1 : 0);
 		}
 	}
+	const bool viewing = viewListOpen();
 	if(g->dInfo.isInDuel) {
 		auto& f = g->dField;
+		// Xyz materials of the monster under the cursor, for its description
+		const ygo::ClientCard* hovered = nullptr;
+		for(int p = 0; p < 2; p++)
+			for(auto* zone : { &f.mzone[p], &f.szone[p] })
+				for(auto* c : *zone)
+					if(c && c == f.hovered_card)
+						hovered = c;
+		if(hovered && hovered->code && hovered->code == g->showingcard && (hovered->position & POS_FACEUP) &&
+		   ((hovered->type & TYPE_XYZ) || !hovered->overlayed.empty())) {
+			std::vector<std::pair<uint32_t, int>> names;
+			for(const auto* m : hovered->overlayed) {
+				auto it = std::find_if(names.begin(), names.end(), [&](const auto& n) { return n.first == m->code; });
+				if(it == names.end())
+					names.emplace_back(m->code, 1);
+				else
+					it->second++;
+			}
+			std::wstring text;
+			for(const auto& n : names) {
+				if(!text.empty())
+					text += L", ";
+				text += n.first ? cleanText(ygo::gDataManager->GetName(n.first).data()) : std::wstring(L"?");
+				if(n.second > 1)
+					text += epro::format(L" \u00D7{}", n.second);
+			}
+			out += epro::format(L"materials\t{}\t{}\t{}\n", hovered->code, hovered->overlayed.size(), text);
+		}
+		const auto back = navBackLabel();
+		if(!back.empty())
+			out += epro::format(L"back\t{}\n", back);
+		const bool can_act = canActFromList();
 		auto list = [&](const wchar_t* kind, irr::gui::IGUIElement* window, const std::vector<ygo::ClientCard*>& cards) {
 			out += epro::format(L"cardlist\t{}\t{}\n", kind, cleanText(window->getText()));
 			// ordering cards (deck top/bottom, chain order): the number given to each card so far
@@ -1853,14 +2392,20 @@ void sendSnapshot() {
 				out += L"sorting\n";
 			for(size_t i = 0; i < cards.size(); i++) {
 				const auto* c = cards[i];
-				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
-									static_cast<int>(c->location), sorting ? f.sort_list[i] : 0);
+				const uint32_t ops = &cards == &f.display_cards && can_act ? (c->cmdFlag & LIST_OPS) : 0;
+				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
+									static_cast<int>(c->location), sorting ? f.sort_list[i] : 0, ops);
 			}
 		};
 		if(reallyVisible(g->wCardSelect))
-			list(L"select", g->wCardSelect, f.selectable_cards);
-		else if(reallyVisible(g->wCardDisplay))
-			list(L"display", g->wCardDisplay, f.display_cards);
+			list(viewing ? L"view" : g->dInfo.curMsg == MSG_CONFIRM_CARDS ? L"display" : L"select", g->wCardSelect, f.selectable_cards);
+		else if(reallyVisible(g->wCardDisplay)) {
+			list(L"view", g->wCardDisplay, f.display_cards);
+			// the game's own words for what can be done with a card of the list
+			for(const auto& op : { std::make_pair(COMMAND_ACTIVATE, g->btnActivate), std::make_pair(COMMAND_SPSUMMON, g->btnSPSummon),
+								  std::make_pair(COMMAND_RESET, g->btnReset) })
+				out += epro::format(L"cardop\t{}\t{}\n", op.first, cleanText(op.second->getText()));
+		}
 		else if(fieldSelecting()) {
 			// choices that live on the field: list them so they can be tapped down here
 			const auto cards = fieldChoices();
@@ -1875,10 +2420,13 @@ void sendSnapshot() {
 				out += L"fieldcancel\n";
 		}
 	}
+	bool role_taken[DR_MORE + 1] = {};
 	for(size_t i = 0; i < controls.size(); i++) {
 		const auto& c = controls[i];
 		if(!c.element || !reallyVisible(c.element))
 			continue;
+		if(viewing && c.group == DG_PROMPT)
+			continue; // a list to look at has no answers; a question behind it waits until it's closed
 		int flags = 0;
 		if(c.element->isEnabled())
 			flags |= DF_ENABLED;
@@ -1895,7 +2443,10 @@ void sendSnapshot() {
 			if(c.element->getID() < 0)
 				flags |= DF_INERT;
 		}
-		const int role = roleApplies(c, controls) ? c.role : DR_NONE;
+		int role = roleApplies(c, controls) ? c.role : DR_NONE;
+		// a controller button does one thing: only the first answer gets it (as clickRole does)
+		if(c.group == DG_PROMPT && role != DR_NONE && c.element->isEnabled() && std::exchange(role_taken[role], true))
+			role = DR_NONE;
 		auto label = cleanText(c.label ? c.label : c.element->getText());
 		if(label.empty())
 			continue;
@@ -1931,6 +2482,9 @@ void dualScreenFrame(uint32_t delta_ms) {
 		irr_input_handler = app_global->onInputEvent;
 		app_global->onInputEvent = gamepadInputHook;
 	}
+	tidyWindows();
+	runPendingCardOp(delta_ms);
+	updateAutoNav(delta_ms);
 	updateCursor(delta_ms);
 	updateParking();
 	checkBackgroundsAfterSkinChange();
@@ -1967,6 +2521,34 @@ void dualScreenSetNintendoLayout(bool nintendo) {
 
 void dualScreenTogglePanel() {
 	dual_panel = !dual_panel;
+}
+
+// The game screen's cursor is the selection frame: the game's own white hover square steps aside
+bool dualScreenFieldCursor() {
+	return dual_controller && pad.jump;
+}
+
+// The hand card under the selection frame stands out a little
+float dualScreenCardScale(const ygo::ClientCard* card) {
+	return card->is_hovered && card->location == LOCATION_HAND && dualScreenFieldCursor() ? 1.1f : 1.f;
+}
+
+// An action on a card of the open list (op: COMMAND_ACTIVATE, COMMAND_SPSUMMON or COMMAND_RESET)
+void dualScreenCardOp(int index, int op) {
+	auto* g = ygo::mainGame;
+	if(!g || !g->dInfo.isInDuel || !reallyVisible(g->wCardDisplay) || !canActFromList())
+		return;
+	const auto& cards = g->dField.display_cards;
+	if(index < 0 || index >= static_cast<int>(cards.size()))
+		return;
+	const auto bit = static_cast<uint32_t>(op);
+	if((bit == COMMAND_ACTIVATE || bit == COMMAND_SPSUMMON || bit == COMMAND_RESET) && (cards[index]->cmdFlag & bit))
+		queueCardOp(cards[index], bit);
+}
+
+void dualScreenCloseList() {
+	if(viewListOpen())
+		closeViewList();
 }
 
 bool dualScreenWideField() {
@@ -2181,6 +2763,15 @@ void dualScreenPile(int which) {
 	auto* g = ygo::mainGame;
 	if(!g || !g->dInfo.isInDuel || which < 0 || which > 7)
 		return;
+	static constexpr int location[] = { LOCATION_GRAVE, LOCATION_REMOVED, LOCATION_EXTRA };
+	if(which % 4 < 3) {
+		auto& f = g->dField;
+		const int player = which / 4;
+		const auto& pile = which % 4 == 0 ? f.grave[player] : which % 4 == 1 ? f.remove[player] : f.extra[player];
+		if(!pile.empty())
+			openPileView(location[which % 4], player);
+		return;
+	}
 	// Same as the F1-F8 hotkeys: own GY, banished, Extra, materials, then the opponent's
 	irr::SEvent ev{};
 	ev.EventType = irr::EET_KEY_INPUT_EVENT;
@@ -2211,8 +2802,17 @@ void dualScreenPickCard(int index, bool info_only) {
 				g->ShowCardInfo(cards[index]->code);
 			return;
 		}
+		auto* card = cards[index];
+		// in a pile: this is the card the player picked, no need to look for it in there again
+		if((card->location & PILES) && canActFromList()) {
+			const uint32_t op = card->cmdFlag & COMMAND_ACTIVATE ? COMMAND_ACTIVATE : card->cmdFlag & COMMAND_RESET;
+			if(op) {
+				queueCardOp(card, op);
+				return;
+			}
+		}
 		irr::core::position2di p;
-		if(cardScreenPos(cards[index], p))
+		if(cardScreenPos(card, p))
 			clickScreen(p);
 		return;
 	}
@@ -2248,27 +2848,21 @@ void dualScreenOpenPile(int location) {
 		case LOCATION_EXTRA: pile = &f.extra[0]; break;
 		default: return;
 	}
-	const auto msg = g->dInfo.curMsg;
-	const bool can_act = msg == MSG_SELECT_IDLECMD || msg == MSG_SELECT_BATTLECMD || msg == MSG_SELECT_CHAIN;
-	if(!can_act || pile->empty()) {
-		// Nothing to do with it right now: just show the cards (like F1-F3)
-		if(location != LOCATION_DECK)
-			f.ShowPileDisplayCards(location, 0);
+	if(pile->empty())
+		return;
+	if(location != LOCATION_DECK || g->dInfo.isSingleMode) {
+		// the cards themselves; the ones that can do something right now offer it in the list
+		openPileView(location, 0);
 		return;
 	}
-	// Same as clicking the pile on the field: offers Special Summon / Activate / List
+	// The deck of a real duel stays closed; only its actions, if it has any
+	if(!canActFromList())
+		return;
 	int command_flag = 0;
 	for(auto* pcard : *pile)
 		command_flag |= pcard->cmdFlag;
-	if(location != LOCATION_DECK || g->dInfo.isSingleMode)
-		command_flag |= COMMAND_LIST;
 	if(!command_flag)
 		return;
-	if(command_flag == COMMAND_LIST) {
-		// nothing to do with these cards but look at them: open the list straight away
-		f.ShowPileDisplayCards(location, 0);
-		return;
-	}
 	f.command_controler = 0;
 	f.command_location = location;
 	f.command_sequence = 0;
@@ -2589,9 +3183,79 @@ void drawDiagnostics() {
 	font->draw(text.data(), box, irr::video::SColor(255, 255, 230, 120), false, true);
 }
 
+namespace {
+// The outline of a quad, moved outwards by some pixels
+void drawOutline(const Quad& q, float grow, irr::video::SColor color) {
+	std::array<irr::core::position2di, 4> p;
+	for(int i = 0; i < 4; i++) {
+		auto a = q[i] - q[(i + 3) % 4], b = q[i] - q[(i + 1) % 4];
+		a.normalize();
+		b.normalize();
+		const auto at = q[i] + (a + b) * grow;
+		p[i].set(static_cast<irr::s32>(std::lround(at.X)), static_cast<irr::s32>(std::lround(at.Y)));
+	}
+	for(int i = 0; i < 4; i++)
+		ygo::mainGame->driver->draw2DLine(p[i], p[(i + 1) % 4], color);
+}
+
+// Selection mode: a thick glowing frame that hugs the card and glides to the next one.
+// Dimmed while the controller is on the bottom screen or nothing has moved for a while.
+void drawSelection() {
+	static Quad frame{}, echo[2]{};
+	static bool placed = false;
+	static float clock = 0, level = 1;
+	if(pad_target.id < 0 || pad.away) {
+		placed = false;
+		return;
+	}
+	const float dt = static_cast<float>(std::min(pad.frame_ms, 100u));
+	clock += dt / 1000.f;
+	auto approach = [dt](Quad& q, const Quad& to, float ms) {
+		const float k = 1.f - std::exp(-dt / ms);
+		for(int i = 0; i < 4; i++)
+			q[i] += (to[i] - q[i]) * k;
+	};
+	if(!placed) {
+		frame = echo[0] = echo[1] = pad_target.quad;
+		placed = true;
+	}
+	approach(frame, pad_target.quad, 28.f); // there in about a tenth of a second
+	approach(echo[0], pad_target.quad, 50.f);
+	approach(echo[1], pad_target.quad, 75.f);
+	level += ((pad.hidden ? 0.4f : 1.f) - level) * (1.f - std::exp(-dt / 60.f));
+
+	const float unit = std::max(0.6f, ygo::mainGame->window_size.Height / 1080.f);
+	const float pulse = 0.5f + 0.5f * std::sin(clock * 5.2f);
+	auto color = [&](float alpha, float white) {
+		auto mix = [white](irr::u32 c) { return static_cast<irr::u32>(c + (255 - c) * white); };
+		return irr::video::SColor(static_cast<irr::u32>(std::min(255.f, alpha * level)), mix(dual_accent.getRed()),
+								  mix(dual_accent.getGreen()), mix(dual_accent.getBlue()));
+	};
+	// on the move it leaves a short trail
+	for(int i = 1; i >= 0; i--)
+		if((echo[i][0] - frame[0]).getLength() + (echo[i][2] - frame[2]).getLength() > 8.f * unit)
+			for(int j = 0; j < 3; j++)
+				drawOutline(echo[i], j * 1.f, color(i ? 60.f : 110.f, 0));
+	const float thick = (pad_target.empty ? 2.5f : 6.f) * unit;
+	const float glow = (pad_target.empty ? 4.f : 12.f) * unit;
+	const irr::video::SColor dark(static_cast<irr::u32>(200 * level), 6, 8, 14);
+	drawOutline(frame, 0.f, dark);
+	for(float j = 1.f; j <= thick; j += 0.7f) // brightest along the middle
+		drawOutline(frame, j, color(255, (0.25f + 0.35f * pulse) * (1.f - std::abs(2.f * j / thick - 1.f))));
+	for(float j = 1.f; j <= glow; j += 1.f) {
+		const float fade = 1.f - j / glow;
+		drawOutline(frame, thick + j, color(150.f * fade * fade * (0.45f + 0.55f * pulse), 0));
+	}
+}
+}
+
 void dualScreenDrawOverlay() {
 	if(ygo::mainGame)
 		drawDiagnostics();
+	if(ygo::mainGame && dualScreenFieldCursor()) {
+		drawSelection();
+		return;
+	}
 	if(!dual_controller || !ygo::mainGame || pad.cx < 0 || pad.hidden)
 		return;
 	auto* driver = ygo::mainGame->driver;
@@ -2742,6 +3406,16 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenPickCard(
 		JNIEnv* env, jclass thiz, jint index, jboolean info_only) {
 		porting::dualScreenQueue([index, info_only]() { porting::dualScreenPickCard(index, info_only); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenCardOp(
+		JNIEnv*, jclass, jint index, jint op) {
+		porting::dualScreenQueue([index, op]() { porting::dualScreenCardOp(index, op); });
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenCloseList(
+		JNIEnv*, jclass) {
+		porting::dualScreenQueue([]() { porting::dualScreenCloseList(); });
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenOpenPile(
