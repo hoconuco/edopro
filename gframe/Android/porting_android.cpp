@@ -1257,6 +1257,9 @@ struct PadState {
 	// the right stick's cursor: moves freely over the field until the left stick takes over again
 	bool floating = false;
 	bool landing = false;  // back to selection mode: first light up the nearest card, then move
+	// pressing a stick (L3/R3) also tilts it a little: that must not count as moving it
+	int guard_ms = 0;          // ignore both sticks for this long
+	uint32_t since_stick = 10000; // since a stick took the controller from the bottom screen
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -1340,10 +1343,17 @@ void setNavActive(bool active) {
 	callDualString("dualScreenNav", active ? L"on" : L"off");
 }
 
-bool askCompanionBack(); // further down
+// A stick was moved: the field has the controller
+void stickTakesOver() {
+	if(dual_nav)
+		pad.since_stick = 0;
+	setNavActive(false);
+}
+
+bool askCompanionBack(bool soft = false); // further down
 
 // With the controller on a list below, B closes it or presses its Cancel / Finish button.
-// What B would do there, for the hint on the companion screen (empty: back to the field).
+// What B would do there, for the hint on the companion screen (empty: nothing to go back from).
 std::wstring navBackLabel() {
 	auto* g = ygo::mainGame;
 	if(!g || !g->dInfo.isInDuel)
@@ -1369,7 +1379,7 @@ bool navBack() {
 	auto* g = ygo::mainGame;
 	if(!g || !g->dInfo.isInDuel)
 		return false;
-	if(askCompanionBack()) // its full card view, or the card picked in a list
+	if(askCompanionBack(true)) // its full card view, or the card picked in a list
 		return true;
 	if(navBackLabel().empty())
 		return false;
@@ -1411,6 +1421,9 @@ void updateAutoNav(uint32_t delta_ms) {
 
 void handlePadButton(int32_t keycode, bool down) {
 	setControllerActive(true);
+	const bool stick_click = keycode == AKEYCODE_BUTTON_THUMBL || keycode == AKEYCODE_BUTTON_THUMBR;
+	if(stick_click)
+		pad.guard_ms = down ? 400 : 200;
 	const bool dpad = keycode == AKEYCODE_DPAD_UP || keycode == AKEYCODE_DPAD_DOWN || keycode == AKEYCODE_DPAD_LEFT ||
 		keycode == AKEYCODE_DPAD_RIGHT || keycode == AKEYCODE_DPAD_CENTER;
 	// Settings > Controls is waiting for a button: report it and do nothing else
@@ -1427,8 +1440,14 @@ void handlePadButton(int32_t keycode, bool down) {
 		for(int a = 0; a < PA_COUNT; a++)
 			if(dual_binds[a] == keycode)
 				action = a;
-		if(action < 0)
-			return; // unbound button
+		if(action < 0) {
+			// Without an action of their own, Select and the other stick switch screens too
+			const int toggle = dual_binds[PA_TOGGLE];
+			const bool on_stick = toggle == AKEYCODE_BUTTON_THUMBL || toggle == AKEYCODE_BUTTON_THUMBR;
+			if(keycode != AKEYCODE_BUTTON_SELECT && !(stick_click && on_stick))
+				return; // unbound button
+			action = PA_TOGGLE;
+		}
 		if(pad_canonical[action] == 0) { // actions of their own
 			if(down && ygo::mainGame && ygo::mainGame->dInfo.isInDuel) {
 				switch(action) {
@@ -1458,7 +1477,7 @@ void handlePadButton(int32_t keycode, bool down) {
 	}
 	// Keyboard open on the companion screen: all buttons belong to it
 	if(dual_active && dual_keyboard) {
-		if(!down)
+		if(!down || (stick_click && keycode == AKEYCODE_BUTTON_SELECT)) // Select is Space, a stick isn't
 			return;
 		const wchar_t* cmd = nullptr;
 		switch(keycode) {
@@ -1513,16 +1532,16 @@ void handlePadButton(int32_t keycode, bool down) {
 				}
 				break;
 			case AKEYCODE_BUTTON_B:
+				// On the bottom screen B only ever goes back or cancels; it never leaves that screen
+				// (that's PA_TOGGLE). With nothing to go back from it does nothing.
 				if(dual_nav) {
-					if(down && !navBack())
-						setNavActive(false); // back to the field
-					if(!down)
-						pad.swallow_b = false;
-					return;
+					pad.swallow_b = down; // what it closes may hand the controller back before the release
+					if(!down || navBack() || !ygo::mainGame || (ygo::mainGame->dInfo.isInDuel && !questionOpen()))
+						return;
 				}
 				// B answers no / cancels when something is asked, and steps back in the menus
 				// (never leaving the deck editor or quitting; in duels and the editor it stays a right click)
-				if(down && ygo::mainGame && (questionOpen() || (!ygo::mainGame->dInfo.isInDuel && !ygo::mainGame->is_building))) {
+				if(down && ygo::mainGame && (dual_nav || questionOpen() || (!ygo::mainGame->dInfo.isInDuel && !ygo::mainGame->is_building))) {
 					pad.swallow_b = true;
 					auto* g = ygo::mainGame;
 					if(reallyVisible(g->wPosSelect)) { // position choice: B is Defense
@@ -1553,7 +1572,9 @@ void handlePadButton(int32_t keycode, bool down) {
 				if(down) callDualString("dualScreenNav", L"tabnext");
 				return;
 			case AKEYCODE_BUTTON_SELECT:
-				if(down) setNavActive(!dual_nav); // switch between the field and the buttons below
+				// switch between the field and the buttons below. Pressing a stick may have tilted it
+				// just before: then it already left the bottom screen, which is what was asked for
+				if(down) setNavActive(!(dual_nav || (stick_click && pad.since_stick < 300)));
 				return;
 			case AKEYCODE_BUTTON_START:
 				if(down) callDualString("dualScreenNav", L"start");
@@ -1600,16 +1621,17 @@ void handlePadButton(int32_t keycode, bool down) {
 // The handheld's Back button: close what's on top, step back, or (on the main menu,
 // pressed twice) quit. The companion screen gets the first say (its keyboard, full card
 // view, pickers, the deck editor's unsaved-changes guard).
-bool askCompanionBack() {
+// soft: only close what is open, never offer to leave (B rather than Android's Back)
+bool askCompanionBack(bool soft) {
 	if(!dual_active)
 		return false;
 	JniAttacher jni;
-	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenBack", JPARAMS()JBOOL);
+	jmethodID mid = jni.env->GetMethodID(nativeActivity, "dualScreenBack", JPARAMS(JBOOL)JBOOL);
 	if(mid == 0) {
 		jni.env->ExceptionClear();
 		return false;
 	}
-	const bool handled = jni.env->CallBooleanMethod(app_global->activity->clazz, mid) != 0;
+	const bool handled = jni.env->CallBooleanMethod(app_global->activity->clazz, mid, static_cast<jboolean>(soft)) != 0;
 	return dualCheckJava(jni.env) && handled;
 }
 
@@ -1621,7 +1643,7 @@ void handleBack(bool soft) {
 		callDualString("dualScreenNav", L"kb:cancel");
 		return;
 	}
-	if(askCompanionBack())
+	if(askCompanionBack(soft))
 		return;
 	if(viewListOpen()) { // before any question behind it
 		closeViewList();
@@ -2096,7 +2118,7 @@ void updateSelection(uint32_t delta_ms) {
 			dir = pad.dir; // near a diagonal: keep going the same way
 		// coming from the bottom screen or from the free cursor
 		const bool from_below = std::exchange(pad.landing, false) || dual_nav;
-		setNavActive(false); // the left stick always means the field
+		stickTakesOver(); // the left stick always means the field
 		if(from_below) {
 			// first light up where the cursor is, then move
 			showCursor();
@@ -2172,6 +2194,11 @@ void prefetchImages() {
 
 void updateCursor(uint32_t delta_ms) {
 	pad.frame_ms = delta_ms;
+	pad.since_stick = std::min(pad.since_stick + delta_ms, 10000u);
+	if(pad.guard_ms > 0) {
+		pad.guard_ms -= static_cast<int>(delta_ms);
+		pad.lx = pad.ly = pad.rx = pad.ry = 0;
+	}
 	if(!dual_controller) {
 		pad.jump = false;
 		return;
@@ -2192,7 +2219,7 @@ void updateCursor(uint32_t delta_ms) {
 	mx = mx * std::abs(mx);
 	my = my * std::abs(my);
 	if(!pad.jump && (mx != 0.f || my != 0.f))
-		setNavActive(false); // the left stick always means the field
+		stickTakesOver(); // the left stick always means the field
 	if(!dual_active) {
 		if(pad.left || pad.hatx < -0.5f) mx = -0.6f;
 		if(pad.right || pad.hatx > 0.5f) mx = 0.6f;
@@ -2205,7 +2232,7 @@ void updateCursor(uint32_t delta_ms) {
 	const bool float_input = pad.jump && !dual_scrolling && (fx != 0.f || fy != 0.f);
 	if(float_input) {
 		pad.floating = true;
-		setNavActive(false);
+		stickTakesOver();
 		showCursor();
 		const float speed = size.Width * 1.1f / 1000.f * dual_cursor_speed;
 		pad.cx = std::min(std::max(pad.cx + fx * std::abs(fx) * speed * delta_ms, 0.f), size.Width - 1.f);
@@ -2319,6 +2346,12 @@ void updateParking() {
 	} else if(dual_active && !g->is_building && g->wMainMenu->isVisible()) {
 		// the main menu's buttons live on the companion screen's Home tab
 		want.push_back(g->wMainMenu);
+	}
+	if(dual_active && !g->dInfo.isInDuel) {
+		// questions and messages (the changelog one on the first start, deck editor warnings...)
+		// are asked on the companion screen in every mode
+		want.push_back(g->wQuery);
+		want.push_back(g->wMessage);
 	}
 	bool phase_back = false;
 	for(auto it = parked.begin(); it != parked.end();) {
