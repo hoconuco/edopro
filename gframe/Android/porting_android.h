@@ -104,6 +104,7 @@ void dualScreenRequestImage(int code);
 void dualScreenSetBackground(std::vector<uint32_t> pixels, int width, int height, bool menu);
 void dualScreenChat();
 void dualScreenSetKeyboard(bool open);
+void dualScreenSetScrolling(bool scrolling);
 void dualScreenSetNintendoLayout(bool nintendo);
 void dualScreenTogglePanel();
 /** True while the side panel is hidden and the field should fill the game screen. **/

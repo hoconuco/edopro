@@ -798,7 +798,7 @@ void appendSettings(std::wstring& out); // the gear menu, defined further down
 namespace {
 
 enum DualGroup : int { DG_PHASE, DG_ACTION, DG_PROMPT, DG_DUEL, DG_DECK, DG_MENU };
-enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R, DR_SAVE, DR_FILTER, DR_DANGER, DR_EXIT, DR_MORE };
+enum DualRole : int { DR_NONE, DR_PRIMARY, DR_SECONDARY, DR_PHASE_L, DR_PHASE_R, DR_SAVE, DR_FILTER, DR_DANGER, DR_EXIT, DR_MORE, DR_SHUFFLE };
 enum DualFlags : int { DF_ENABLED = 1, DF_PRESSED = 2, DF_CURRENT = 4, DF_INERT = 8, DF_TOGGLE = 16 };
 
 struct DualControl {
@@ -926,7 +926,7 @@ std::vector<DualControl> collectControls() {
 	add(g->btnShowList, DG_ACTION);
 	add(g->btnOperation, DG_ACTION);
 	add(g->btnReset, DG_ACTION);
-	add(g->btnShuffle, DG_DUEL);
+	add(g->btnShuffle, DG_DUEL, DR_SHUFFLE);
 	// Prompts
 	add(g->btnYes, DG_PROMPT, DR_PRIMARY);
 	add(g->btnFileSaveYes, DG_PROMPT, DR_PRIMARY);
@@ -1254,6 +1254,9 @@ struct PadState {
 	int dir = 0;           // direction the stick is held in (1 left, 2 right, 3 up, 4 down)
 	float repeat_ms = 0;   // until the next jump while it stays held
 	uint32_t frame_ms = 16;
+	// the right stick's cursor: moves freely over the field until the left stick takes over again
+	bool floating = false;
+	bool landing = false;  // back to selection mode: first light up the nearest card, then move
 } pad;
 
 int32_t (*irr_input_handler)(android_app*, AInputEvent*) = nullptr;
@@ -1318,6 +1321,7 @@ void setControllerActive(bool active) {
 }
 
 std::atomic_bool dual_nav{ false }; // controller is on the companion screen's buttons
+std::atomic_bool dual_scrolling{ false }; // the companion shows something long: the right stick scrolls it
 std::atomic_bool dual_keyboard{ false }; // the companion's keyboard is open: every button types
 
 bool nav_auto = false; // a list opened and took the controller; it goes back to the field afterwards
@@ -2033,6 +2037,32 @@ const FieldSpot* nextSpot(const std::vector<FieldSpot>& spots, const FieldSpot& 
 	return best;
 }
 
+// The card or zone under the free cursor gets the frame, so it's clear what A would press
+void markFloatingSpot() {
+	auto inside = [](const Quad& q) {
+		for(int i = 0; i < 4; i++) {
+			const auto& a = q[i];
+			const auto& b = q[(i + 1) % 4];
+			if((b.X - a.X) * (pad.cy - a.Y) - (b.Y - a.Y) * (pad.cx - a.X) < 0)
+				return false;
+		}
+		return true;
+	};
+	const FieldSpot* found = nullptr;
+	const auto spots = fieldSpots(); // the hands come first in the list
+	for(const auto& s : spots) {
+		if(!inside(s.quad))
+			continue;
+		const bool hand = ((s.id >> 8) & 0xfffff) == LOCATION_HAND;
+		if(!found || (hand && (s.id >> 28) == 0)) // in the player's hand the later card is on top
+			found = &s;
+	}
+	if(found)
+		pad_target = *found;
+	else
+		pad_target.id = -1;
+}
+
 void updateSelection(uint32_t delta_ms) {
 	const auto spots = fieldSpots();
 	if(spots.empty())
@@ -2064,10 +2094,11 @@ void updateSelection(uint32_t delta_ms) {
 		int dir = ax > ay ? (pad.lx < 0 ? 1 : 2) : (pad.ly < 0 ? 3 : 4);
 		if(pad.dir && dir != pad.dir && std::abs(ax - ay) < 0.2f)
 			dir = pad.dir; // near a diagonal: keep going the same way
-		const bool from_below = dual_nav;
+		// coming from the bottom screen or from the free cursor
+		const bool from_below = std::exchange(pad.landing, false) || dual_nav;
 		setNavActive(false); // the left stick always means the field
 		if(from_below) {
-			// coming from the bottom screen: first light up where the cursor is, then move
+			// first light up where the cursor is, then move
 			showCursor();
 			pad.dir = dir;
 			pad.repeat_ms = 320;
@@ -2149,7 +2180,7 @@ void updateCursor(uint32_t delta_ms) {
 	if(jump != pad.jump) {
 		pad.jump = jump;
 		pad.dir = 0;
-		pad.grabbed = pad.moving = false;
+		pad.grabbed = pad.moving = pad.floating = pad.landing = false;
 		pad_target.id = -1;
 	}
 	if(!ygo::mainGame->dInfo.isInDuel)
@@ -2169,7 +2200,31 @@ void updateCursor(uint32_t delta_ms) {
 		if(pad.down || pad.haty > 0.5f) my = 0.6f;
 	}
 	const auto& size = ygo::mainGame->window_size;
-	if(pad.jump) {
+	// Right stick in a duel: the free cursor, unless the bottom screen has something to scroll
+	const float fx = dead(pad.rx), fy = dead(pad.ry);
+	const bool float_input = pad.jump && !dual_scrolling && (fx != 0.f || fy != 0.f);
+	if(float_input) {
+		pad.floating = true;
+		setNavActive(false);
+		showCursor();
+		const float speed = size.Width * 1.1f / 1000.f * dual_cursor_speed;
+		pad.cx = std::min(std::max(pad.cx + fx * std::abs(fx) * speed * delta_ms, 0.f), size.Width - 1.f);
+		pad.cy = std::min(std::max(pad.cy + fy * std::abs(fy) * speed * delta_ms, 0.f), size.Height - 1.f);
+		postMouse(irr::EMIE_MOUSE_MOVED);
+	} else if(pad.floating && std::max(std::abs(pad.lx), std::abs(pad.ly)) > 0.5f) {
+		pad.floating = false; // left stick: back to jumping, from the card nearest to the cursor
+		pad.landing = true;
+		pad.spot = -2;
+		pad.dir = 0;
+	}
+	if(pad.jump && pad.floating) {
+		markFloatingSpot();
+		if(!float_input && !pad.hidden && !pad.lmb && !pad.rmb) {
+			pad.idle_ms += delta_ms;
+			if(dual_hide_ms > 0 && pad.idle_ms > static_cast<uint32_t>(dual_hide_ms))
+				hideCursor();
+		}
+	} else if(pad.jump) {
 		updateSelection(delta_ms);
 	} else if(mx != 0.f || my != 0.f) {
 		showCursor();
@@ -2196,7 +2251,7 @@ void updateCursor(uint32_t delta_ms) {
 	const float ry = dual_invert_scroll ? -dead(pad.ry) : dead(pad.ry);
 	if(dual_active) {
 		// right stick scrolls whatever the companion screen is showing
-		if(ry != 0.f) {
+		if(ry != 0.f && !float_input) {
 			pad.wheel_acc += ry * std::abs(ry) * delta_ms * 2.2f;
 			const int px = static_cast<int>(pad.wheel_acc);
 			if(px != 0) {
@@ -2451,17 +2506,23 @@ void sendSnapshot() {
 				out += L"fieldcancel\n";
 		}
 	}
-	bool role_taken[DR_MORE + 1] = {};
+	bool role_taken[DR_SHUFFLE + 1] = {};
 	for(size_t i = 0; i < controls.size(); i++) {
 		const auto& c = controls[i];
-		if(!c.element || !reallyVisible(c.element))
+		if(!c.element)
+			continue;
+		// The rules allow one shuffle of the hand per phase and the game hides the button in between;
+		// down here it keeps its place, switched off
+		const bool resting = c.role == DR_SHUFFLE && !reallyVisible(c.element) && g->dInfo.isInDuel &&
+			!g->dInfo.isReplay && g->dInfo.player_type != 7;
+		if(!reallyVisible(c.element) && !resting)
 			continue;
 		if(viewing && c.group == DG_PROMPT)
 			continue; // a list to look at has no answers; a question behind it waits until it's closed
 		if(picked_on_field && c.group == DG_ACTION)
 			continue; // offered with the picked card of the list
 		int flags = 0;
-		if(c.element->isEnabled())
+		if(c.element->isEnabled() && !resting)
 			flags |= DF_ENABLED;
 		if(c.element->getType() == irr::gui::EGUIET_BUTTON) {
 			auto* b = static_cast<irr::gui::IGUIButton*>(c.element);
@@ -2546,6 +2607,10 @@ void dualScreenSetActive(bool active) {
 
 void dualScreenSetKeyboard(bool open) {
 	dual_keyboard = open;
+}
+
+void dualScreenSetScrolling(bool scrolling) {
+	dual_scrolling = scrolling;
 }
 
 void dualScreenSetNintendoLayout(bool nintendo) {
@@ -3295,14 +3360,15 @@ void dualScreenDrawOverlay() {
 		drawDiagnostics();
 	if(ygo::mainGame && dualScreenFieldCursor()) {
 		drawSelection();
-		return;
+		if(!pad.floating)
+			return;
 	}
 	if(!dual_controller || !ygo::mainGame || pad.cx < 0 || pad.hidden)
 		return;
 	auto* driver = ygo::mainGame->driver;
 	const irr::core::position2di c(static_cast<irr::s32>(pad.cx), static_cast<irr::s32>(pad.cy));
 	const irr::s32 r = std::max<irr::s32>(8, static_cast<irr::s32>(ygo::mainGame->window_size.Height / 70));
-	if(pad.grabbed && ygo::mainGame->dInfo.isInDuel) {
+	if(pad.grabbed && !pad.floating && ygo::mainGame->dInfo.isInDuel) {
 		// grabbed a card: four gold corner brackets close in around the cursor
 		pad.grab_anim = std::min(1.f, pad.grab_anim + 0.12f);
 		const float e = 1.f - (1.f - pad.grab_anim) * (1.f - pad.grab_anim);
@@ -3487,6 +3553,11 @@ extern "C" {
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetKeyboard(
 		JNIEnv* env, jclass thiz, jboolean open) {
 		porting::dualScreenSetKeyboard(open);
+	}
+
+	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenSetScrolling(
+		JNIEnv*, jclass, jboolean scrolling) {
+		porting::dualScreenSetScrolling(scrolling);
 	}
 
 	JNIEXPORT void JNICALL Java_io_github_edo9300_edopro_EpNativeActivity_dualScreenChat(
