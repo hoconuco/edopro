@@ -841,7 +841,11 @@ bool fieldSelecting() {
 	if(!g || !g->dInfo.isInDuel || g->dInfo.isReplay || !reallyVisible(g->stHintMsg))
 		return false;
 	if(reallyVisible(g->wCardSelect) || reallyVisible(g->wQuery) || reallyVisible(g->wOptions) ||
-	   reallyVisible(g->wPosSelect) || reallyVisible(g->wMessage) || g->wCmdMenu->isVisible())
+	   reallyVisible(g->wPosSelect) || reallyVisible(g->wMessage))
+		return false;
+	// a card's action menu is a step of its own, except when choosing an effect to activate:
+	// there it only says which card is picked, and the choices stay on the companion screen
+	if(g->wCmdMenu->isVisible() && g->dInfo.curMsg != MSG_SELECT_CHAIN)
 		return false;
 	switch(g->dInfo.curMsg) {
 		case MSG_SELECT_CHAIN: case MSG_SELECT_CARD: case MSG_SELECT_UNSELECT_CARD: case MSG_SELECT_TRIBUTE:
@@ -850,6 +854,11 @@ bool fieldSelecting() {
 		default:
 			return false;
 	}
+}
+
+// Choosing which effect to activate: every choice carries its action, like the cards of a pile
+bool chainPicking() {
+	return ygo::mainGame && ygo::mainGame->dInfo.curMsg == MSG_SELECT_CHAIN && fieldSelecting();
 }
 
 std::vector<ygo::ClientCard*> fieldChoices() {
@@ -1132,10 +1141,10 @@ void runPendingCardOp(uint32_t delta_ms) {
 	auto* card = pending_op.card;
 	const auto op = pending_op.op;
 	pending_op.card = nullptr;
-	// only a card that is still in one of the piles (never a stale pointer)
+	// only a card that is still in the duel (never a stale pointer)
 	bool found = false;
 	for(int p = 0; p < 2; p++)
-		for(auto* pile : { &f.deck[p], &f.grave[p], &f.remove[p], &f.extra[p] })
+		for(auto* pile : { &f.deck[p], &f.grave[p], &f.remove[p], &f.extra[p], &f.hand[p], &f.mzone[p], &f.szone[p] })
 			found = found || std::find(pile->begin(), pile->end(), card) != pile->end();
 	if(!found || !(card->cmdFlag & op))
 		return;
@@ -1337,6 +1346,11 @@ std::wstring navBackLabel() {
 		return L"";
 	if(viewListOpen())
 		return L"Close";
+	if(fieldSelecting()) {
+		if(reallyVisible(g->btnCancelOrFinish) && g->btnCancelOrFinish->isEnabled())
+			return cleanText(g->btnCancelOrFinish->getText());
+		return chainPicking() && !g->dField.chain_forced ? L"Cancel" : L"";
+	}
 	if(!reallyVisible(g->wCardSelect) && !reallyVisible(g->wOptions))
 		return L"";
 	if(reallyVisible(g->btnCancelOrFinish) && g->btnCancelOrFinish->isEnabled())
@@ -1370,7 +1384,7 @@ void updateAutoNav(uint32_t delta_ms) {
 	static bool was_open = false;
 	static uint32_t closed_ms = 0;
 	const bool open = dual_active && g->dInfo.isInDuel && !dual_panel &&
-		(viewListOpen() || reallyVisible(g->wCardSelect) || reallyVisible(g->wOptions));
+		(viewListOpen() || reallyVisible(g->wCardSelect) || reallyVisible(g->wOptions) || chainPicking());
 	if(open) {
 		closed_ms = 0;
 		if(!was_open && dual_controller && !dual_nav) {
@@ -2238,6 +2252,8 @@ void updateParking() {
 			want.push_back(g->wCardImg);
 			want.push_back(g->wInfos);
 		}
+		if(fieldSelecting())
+			want.push_back(g->stHintMsg); // it's the title of the choice on the companion screen
 		for(irr::gui::IGUIElement* e : std::initializer_list<irr::gui::IGUIElement*>{
 				g->wCmdMenu, g->btnRestartSingle,
 				// prompts and card lists are fully handled on the companion screen
@@ -2351,6 +2367,7 @@ void sendSnapshot() {
 		}
 	}
 	const bool viewing = viewListOpen();
+	bool picked_on_field = false;
 	if(g->dInfo.isInDuel) {
 		auto& f = g->dField;
 		// Xyz materials of the monster under the cursor, for its description
@@ -2384,6 +2401,7 @@ void sendSnapshot() {
 		if(!back.empty())
 			out += epro::format(L"back\t{}\n", back);
 		const bool can_act = canActFromList();
+		const bool chain = chainPicking();
 		auto list = [&](const wchar_t* kind, irr::gui::IGUIElement* window, const std::vector<ygo::ClientCard*>& cards) {
 			out += epro::format(L"cardlist\t{}\t{}\n", kind, cleanText(window->getText()));
 			// ordering cards (deck top/bottom, chain order): the number given to each card so far
@@ -2392,19 +2410,22 @@ void sendSnapshot() {
 				out += L"sorting\n";
 			for(size_t i = 0; i < cards.size(); i++) {
 				const auto* c = cards[i];
-				const uint32_t ops = &cards == &f.display_cards && can_act ? (c->cmdFlag & LIST_OPS) : 0;
+				const uint32_t ops = (chain || &cards == &f.display_cards) && can_act ? (c->cmdFlag & LIST_OPS) : 0;
 				out += epro::format(L"card\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i, c->code, c->is_selected ? 1 : 0, c->controler,
 									static_cast<int>(c->location), sorting ? f.sort_list[i] : 0, ops);
 			}
+		};
+		// the game's own words for what can be done with a card of the list
+		auto opNames = [&]() {
+			for(const auto& op : { std::make_pair(COMMAND_ACTIVATE, g->btnActivate), std::make_pair(COMMAND_SPSUMMON, g->btnSPSummon),
+								  std::make_pair(COMMAND_RESET, g->btnReset) })
+				out += epro::format(L"cardop\t{}\t{}\n", op.first, cleanText(op.second->getText()));
 		};
 		if(reallyVisible(g->wCardSelect))
 			list(viewing ? L"view" : g->dInfo.curMsg == MSG_CONFIRM_CARDS ? L"display" : L"select", g->wCardSelect, f.selectable_cards);
 		else if(reallyVisible(g->wCardDisplay)) {
 			list(L"view", g->wCardDisplay, f.display_cards);
-			// the game's own words for what can be done with a card of the list
-			for(const auto& op : { std::make_pair(COMMAND_ACTIVATE, g->btnActivate), std::make_pair(COMMAND_SPSUMMON, g->btnSPSummon),
-								  std::make_pair(COMMAND_RESET, g->btnReset) })
-				out += epro::format(L"cardop\t{}\t{}\n", op.first, cleanText(op.second->getText()));
+			opNames();
 		}
 		else if(fieldSelecting()) {
 			// choices that live on the field: list them so they can be tapped down here
@@ -2415,6 +2436,16 @@ void sendSnapshot() {
 				out += epro::format(L"prompt\t{}\n", cleanText(g->stHintMsg->getText()));
 			else
 				list(L"field", g->stHintMsg, cards);
+			if(chain) {
+				opNames();
+				// clicked on the field: that card is the one picked in the list
+				if(g->wCmdMenu->isVisible())
+					for(size_t i = 0; i < cards.size(); i++)
+						if(cards[i] == f.clicked_card && (cards[i]->cmdFlag & LIST_OPS)) {
+							out += epro::format(L"pick\t{}\n", i);
+							picked_on_field = true;
+						}
+			}
 			const bool can_cancel = g->dInfo.curMsg == MSG_SELECT_CHAIN ? !f.chain_forced : false;
 			if(can_cancel && !reallyVisible(g->btnCancelOrFinish))
 				out += L"fieldcancel\n";
@@ -2427,6 +2458,8 @@ void sendSnapshot() {
 			continue;
 		if(viewing && c.group == DG_PROMPT)
 			continue; // a list to look at has no answers; a question behind it waits until it's closed
+		if(picked_on_field && c.group == DG_ACTION)
+			continue; // offered with the picked card of the list
 		int flags = 0;
 		if(c.element->isEnabled())
 			flags |= DF_ENABLED;
@@ -2536,9 +2569,13 @@ float dualScreenCardScale(const ygo::ClientCard* card) {
 // An action on a card of the open list (op: COMMAND_ACTIVATE, COMMAND_SPSUMMON or COMMAND_RESET)
 void dualScreenCardOp(int index, int op) {
 	auto* g = ygo::mainGame;
-	if(!g || !g->dInfo.isInDuel || !reallyVisible(g->wCardDisplay) || !canActFromList())
+	if(!g || !g->dInfo.isInDuel || !canActFromList())
 		return;
-	const auto& cards = g->dField.display_cards;
+	std::vector<ygo::ClientCard*> cards;
+	if(reallyVisible(g->wCardDisplay))
+		cards = g->dField.display_cards;
+	else if(chainPicking())
+		cards = fieldChoices();
 	if(index < 0 || index >= static_cast<int>(cards.size()))
 		return;
 	const auto bit = static_cast<uint32_t>(op);
@@ -2790,6 +2827,10 @@ void dualScreenPickCard(int index, bool info_only) {
 	if(!select && !display) {
 		if(!fieldSelecting())
 			return;
+		if(index == -2) { // back from a picked card to the list
+			g->wCmdMenu->setVisible(false);
+			return;
+		}
 		if(index < 0) { // "Don't activate" / cancel, same as a right click
 			f.CancelOrFinish();
 			return;
